@@ -2,7 +2,7 @@
 
 import logging
 import secrets
-from typing import Literal, NamedTuple
+from typing import Literal, NamedTuple, Optional
 
 from fastapi import Header, HTTPException, Query, status
 
@@ -19,7 +19,7 @@ class ClientInfo(NamedTuple):
     client_type: ClientType
 
 
-def _resolve_client_type(key: str) -> ClientType | None:
+def _resolve_client_type(key: str) -> Optional[ClientType]:
     """Mapeia uma chave apresentada para o tipo de cliente correspondente.
 
     Ordem de verificação:
@@ -41,14 +41,14 @@ def _resolve_client_type(key: str) -> ClientType | None:
 
     # Fallback legado: só é verificado quando as chaves específicas não estão
     # configuradas, evitando que a chave genérica "vaze" para outros tipos.
-    if not esp32_key and not dashboard_key:
+    if not esp32_key and not dashboard_key and settings.API_KEY:
         if secrets.compare_digest(key, settings.API_KEY):
             return "esp32"
 
     return None
 
 
-async def verify_api_key(x_api_key: str | None = Header(None)) -> ClientInfo:
+async def verify_api_key(x_api_key: Optional[str] = Header(None)) -> ClientInfo:
     """Valida ``X-API-Key`` e retorna o tipo de cliente autenticado.
 
     O header é opcional na assinatura para que a ausência também resulte em 401
@@ -72,13 +72,13 @@ async def verify_api_key(x_api_key: str | None = Header(None)) -> ClientInfo:
 
 
 async def verify_sse_token(
-    x_api_key: str | None = Header(None),
-    token: str | None = Query(None),
+    x_api_key: Optional[str] = Header(None),
+    token: Optional[str] = Query(None),
 ) -> ClientInfo:
     """Valida autenticação para SSE: header ``X-API-Key`` ou query param ``token``.
 
     O query param ``token`` permite que ``EventSource`` do browser se autentique
-    sem cabeçalhos customizados. Aceita apenas chaves do tipo ``dashboard``.
+    sem cabeçalhos customizados. Valida a chave com as mesmas regras do header.
     """
     # Prioriza header; se ausente, usa query param
     key = x_api_key or token
@@ -89,7 +89,6 @@ async def verify_sse_token(
         )
 
     client_type = _resolve_client_type(key)
-    # Para SSE do dashboard, aceita apenas chaves dashboard (ou legada que mapeia para esp32)
     if client_type is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,

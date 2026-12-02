@@ -42,6 +42,8 @@ def salvar_produto(codigo: str, dados: ProdutoUpsert) -> ProdutoResponse:
         dados.conteudo,
         dados.foto_url,
         dados.quantidade,
+        origem=dados.origem,
+        alterar_origem="origem" in dados.model_fields_set,
     )
     if not produto:
         raise ValueError(f"Falha ao salvar o produto {codigo}")

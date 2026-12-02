@@ -1,227 +1,154 @@
 # Despensa
 
-Aplicação de controle de estoque por código de barras. Uma foto tirada pela
-ESP32-CAM pode ser enviada à API; ela lê o EAN e incrementa a quantidade quando
-o produto já está cadastrado. Produtos novos precisam ser cadastrados pelos
-scripts locais, que também podem identificar itens com fontes web e IA.
+A ESP32-CAM registra produtos por código de barras. A API FastAPI mantém o estoque e o histórico no SQLite, e o [dashboard](https://github.com/Neon-Creation/dashboard-despesa) acompanha as leituras em tempo real. Consulte o [guia de execução](GUIA_DE_EXECUCAO.md) para rodar a API, o painel e a câmera juntos.
 
-## Como funciona
+## Fluxo de leitura
 
-1. A ESP32-CAM captura uma foto ao pressionar o botão.
-2. Ela tenta enviá-la por Wi-Fi para a API como `multipart/form-data`, protegida
-   pelo header `X-API-Key`. Se não conseguir, mantém o envio serial USB como
-   alternativa.
-3. A API lê o código de barras em memória, sem salvar a foto. Se o EAN existir
-   no SQLite, soma 1 ao estoque; se não existir, responde `acao: "erro"` com o
-   EAN lido para que o produto seja cadastrado via `PUT /produto/{codigo}`.
-4. Depois do cadastro, um novo upload do mesmo EAN incrementa a quantidade.
-   A API também oferece consultas do estoque e de um produto por EAN.
+1. Pressione o botão físico uma vez com um produto no enquadramento. A placa tira uma foto JPEG e envia `file` e `sessao` por Wi-Fi em `POST /upload`. Em falha de transporte ou resposta 5xx, ela pode reenviar a mesma imagem uma vez com a mesma sessão.
+2. A API lê o código de barras em memória. Se o produto estiver cadastrado, soma uma unidade. Quando detecta mais de um GTIN válido, registra uma leitura ambígua e aguarda uma nova captura com apenas um produto.
+3. Para um GTIN válido e novo, a API tenta os catálogos e depois o Groq, quando configurado. Se houver uma identificação, cadastra o produto com quantidade 1 e registra a origem na mesma transação.
+4. Se a busca terminar sem identificação, a API registra o resultado e envia `produto-nao-cadastrado`. O painel abre o formulário para preencher e confirmar o cadastro manualmente.
 
-## Teste rápido da API
+## API local
 
-Os testes automatizados rodam localmente, não chamam serviços externos e usam
-uma cópia temporária do banco para não alterar `despensa.db`:
-
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-brew install zbar                 # macOS; no Debian/Ubuntu: sudo apt install libzbar0
-pip install -r requirements-dev.txt
-pytest -q
-```
-
-Em macOS com Apple Silicon, o `zbar_compat.py` localiza automaticamente a
-`libzbar` instalada pelo Homebrew, que o `pyzbar` não encontra sozinho.
-
-Para subir a API localmente com Docker:
+Copie `.env.example` para `.env`. Gere dois valores diferentes com `openssl rand -hex 32` e use-os em `API_KEY_ESP32` e `API_KEY_DASHBOARD`. O modo legado aceita `API_KEY` somente quando as duas chaves específicas estão vazias. Configure pelo menos uma chave antes de usar as rotas autenticadas.
 
 ```bash
 cp .env.example .env
-# Edite .env e troque API_KEY por uma chave local de teste.
+# Edite .env com as chaves antes de iniciar.
 docker compose up --build
 ```
 
-Em outro terminal, confirme que a API e o banco estão ativos:
+A API e a documentação interativa ficam em <http://localhost:8000/health> e <http://localhost:8000/docs>. O healthcheck deve retornar `{"status":"ok","database":"connected"}`. O Docker usa o volume `despensa_data` para manter o estoque e o histórico entre reinícios. Um volume novo começa vazio.
+
+Você também pode iniciar o servidor diretamente após instalar as dependências da seção [Scripts locais](#scripts-locais). Aponte a API para um banco próprio e use as chaves definidas no `.env` ou no ambiente.
 
 ```bash
-curl http://localhost:8000/health
+DATABASE_PATH=./despensa-local.db python3 -m api.main
 ```
 
-O resultado esperado é `{"status":"ok","database":"connected"}`. A interface
-interativa dos endpoints fica em <http://localhost:8000/docs>. Para testar o
-envio de uma imagem:
+Para testar o envio em uma API ativa, substitua `SUA_CHAVE_ESP32` pelo valor configurado. Use outra sessão para simular uma nova captura.
 
 ```bash
-curl -X POST http://localhost:8000/upload \
-  -H "X-API-Key: SUA_CHAVE_LOCAL" \
+curl http://localhost:8000/upload \
+  -H "X-API-Key: SUA_CHAVE_ESP32" \
+  -F "sessao=teste-miojo-01" \
   -F "file=@imagens/miojo.jpg"
 ```
 
-O Docker inicia com um banco vazio; nesse caso, um EAN lido será reconhecido,
-mas a resposta informará que o produto ainda não está cadastrado. O banco do
-Docker fica em um volume persistente chamado `despensa_data`.
-
-Para cadastrar esse produto e já permitir a contagem no próximo upload:
+Se o código da foto continuar sem cadastro após a busca, cadastre-o pelo painel ou por `PUT` com o código devolvido no upload. A imagem acima corresponde a `7891079013373`.
 
 ```bash
-curl -X PUT http://localhost:8000/produto/7896051111030 \
-  -H "X-API-Key: SUA_CHAVE_LOCAL" \
+curl -X PUT http://localhost:8000/produto/7891079013373 \
+  -H "X-API-Key: SUA_CHAVE_DASHBOARD" \
   -H "Content-Type: application/json" \
-  -d '{"nome":"Leite integral","marca":"Marca X","conteudo":"1 L"}'
+  -d '{"nome":"Macarrão instantâneo","conteudo":"85 g","origem":"manual"}'
 ```
 
-O `PUT` é idempotente: em produto novo a quantidade começa em 1; em produto
-já existente os metadados são atualizados sem zerar a contagem, a menos que o
-campo opcional `quantidade` seja enviado.
+O cadastro inicia com uma unidade por padrão. Para um produto existente, o `PUT` mantém a contagem atual se `quantidade` estiver ausente. Também aceita `marca`, `conteudo`, `foto_url` (HTTP ou HTTPS) e `origem`.
 
-## API
+## Contrato HTTP
 
-| Método | Rota | Autenticação | Função |
+Envie a chave no cabeçalho `X-API-Key` nas rotas autenticadas.
+
+| Método | Rota | Chave | Função |
 |---|---|---|---|
-| `GET` | `/health` | Não | Verifica a API e a conexão com o banco |
-| `POST` | `/upload` | `X-API-Key` | Recebe uma imagem e tenta contar o produto |
-| `GET` | `/estoque` | `X-API-Key` | Lista os produtos e o total |
-| `GET` | `/produto/{codigo}` | `X-API-Key` | Consulta um produto pelo EAN |
-| `PUT` | `/produto/{codigo}` | `X-API-Key` | Cadastra ou atualiza um produto pelo EAN |
-| `GET` | `/events/estoque` | `X-API-Key` | SSE: eventos de atualização de quantidade |
+| `GET` | `/health` | Pública | Verifica a API e o acesso ao banco |
+| `POST` | `/upload` | ESP32 | Recebe uma imagem e registra a tentativa |
+| `GET` | `/estoque` | ESP32 ou dashboard | Lista os produtos. `total` conta os códigos cadastrados |
+| `GET` | `/produto/{codigo}` | ESP32 ou dashboard | Consulta um produto, com foto e origem quando disponíveis |
+| `PUT` | `/produto/{codigo}` | ESP32 ou dashboard | Cadastra ou atualiza um produto |
+| `GET` | `/produto/{codigo}/sugestao` | Dashboard | Consulta os catálogos e retorna a sugestão e as fontes |
+| `GET` | `/produto/{codigo}/identificar-ia` | Dashboard | Consulta os catálogos e usa o Groq como alternativa, se habilitado |
+| `GET` | `/leituras?limit=25&offset=0` | Dashboard | Lista as tentativas, da mais recente para a mais antiga |
+| `GET` | `/events/estoque` | ESP32 ou dashboard | Acompanha os eventos de estoque e de leitura |
 
-O upload aceita imagens de até `MAX_UPLOAD_MB` (5 MB por padrão) e tem limite
-de 10 requisições por minuto por IP. As consultas de estoque têm limite de 30
-por minuto. O healthcheck não requer chave.
+`POST /upload` aceita imagens de até `MAX_UPLOAD_MB` (5 MB por padrão). Repetições com a mesma `sessao` retornam o resultado persistido. Clientes legados podem omitir `sessao`, e cada upload recebido é tratado como uma nova tentativa. Um produto contado retorna `acao: "contado"`, inclusive no cadastro automático. Um código conhecido pela leitura que ainda exige cadastro retorna `acao: "erro"` e `motivo: "nao_cadastrado"`. Falhas de leitura podem retornar `motivo: "sem_codigo"`, `"ambiguo"`, `"nao_suportado"`, `"imagem_invalida"` ou `"erro_leitura"`.
 
-### Formato do EAN e o campo `total`
+`GET /leituras` retorna uma lista JSON, com `limit` de 1 a 100 e `offset` a partir de zero. A lista inclui a data, o código e o produto quando identificados, o resultado e a quantidade após a leitura. Cadastros automáticos aparecem com `acao: "cadastrado_automaticamente"`.
 
-O EAN nas rotas `/produto/{codigo}` deve ter de 8 a 14 dígitos numéricos
-(`^[0-9]{8,14}$`, cobrindo EAN-8, UPC-A/EAN-13 e EAN-14). Um código fora desse
-formato recebe `400` em `GET` e `PUT`; a resposta e o corpo de cadastro não
-mudaram — o EAN continua sendo apenas o parâmetro da URL.
+As rotas `/produto/{codigo}` aceitam de 8 a 14 dígitos ASCII e devolvem `400` quando o formato é inválido. Consultas externas exigem GTIN de 8, 12, 13 ou 14 dígitos com dígito verificador válido. O SQLite preserva os dados existentes ao acrescentar foto, origem e histórico. Registros legados com código fora do formato são omitidos do estoque da API até a correção pelo proprietário dos dados.
 
-`GET /estoque` devolve `total` como o número de produtos únicos cadastrados
-(uma linha por EAN), **não** a soma das quantidades.
+### Catálogos e busca com IA
 
-**Dados legados:** não há limpeza automática nem alteração do banco. Registros
-já existentes com EAN fora do padrão são omitidos de `GET /estoque` (para não
-quebrar a validação da resposta) e não podem ser consultados ou atualizados
-pela API até serem corrigidos manualmente. Para localizá-los:
+A consulta combina Open Food Facts e UPCitemdb. Para incluir o Cosmos, informe `COSMOS_API_TOKEN` e `COSMOS_USER_AGENT`, disponíveis no portal do provedor. Os catálogos só geram uma sugestão quando o GTIN retornado corresponde ao código solicitado.
 
-```sql
-SELECT codigo, nome FROM produtos
-WHERE codigo IS NULL
-   OR length(codigo) NOT BETWEEN 8 AND 14
-   OR codigo GLOB '*[^0-9]*';
-```
+Configure `GROQ_API_KEY` para habilitar a etapa opcional de IA. O Groq usa apenas os trechos de resultados públicos que mencionam o código. `GROQ_MODEL` e `GROQ_API_URL` permitem configurar o modelo e o endpoint. Com o tempo de consulta limitado, códigos não identificados seguem para o formulário manual, inclusive quando a fonte está indisponível.
 
-A correção é uma decisão operacional do proprietário dos dados; a API apenas
-deixa de expor esses registros até que tenham um EAN válido.
+As duas rotas `GET` retornam `encontrado`, `status` e o estado de cada fonte. Uma resposta encontrada inclui nome e origem, com marca, conteúdo e foto quando disponíveis. Para aplicar uma sugestão aberta pelo formulário, confirme o cadastro no painel.
 
-## Configuração da ESP32-CAM
+### Eventos em tempo real
 
-Copie `firmware/secrets.h.example` para `firmware/secrets.h` e configure SSID,
-senha Wi-Fi, URL completa da rota `/upload` e a mesma chave definida em
-`API_KEY`. O arquivo `secrets.h` é ignorado pelo Git; não publique credenciais.
-Para uma URL `https://`, mantenha configurado o certificado CA correspondente.
-Compile e grave `firmware/esp32_cam.ino` com as bibliotecas da placa, incluindo
-ArduinoJson. A câmera envia a foto à API e sinaliza o resultado pelos bipes e
-pela saída serial.
+| Evento SSE | O que sinaliza |
+|---|---|
+| `estoque-update` | Produto incrementado, cadastrado automaticamente ou atualizado via `PUT` |
+| `produto-nao-cadastrado` | Busca automática encerrada sem identificação para o código |
+| `leitura-registrada` | Nova tentativa no histórico, incluindo falhas de leitura |
 
-## Atualizações em tempo real (SSE)
-
-`GET /events/estoque` mantém uma conexão SSE aberta e envia um evento sempre
-que a quantidade de um produto muda (upload da ESP32 ou cadastro via `PUT`):
-
-```
-event: estoque-update
-data: {"codigo": "7891079013373", "quantidade": 5, "acao": "incrementado"}
-```
-
-O campo `acao` é `incrementado` para uploads e `atualizado` para `PUT`. Cada
-cliente pode manter **uma** conexão SSE por vez; uma segunda conexão recebe
-`429`. A vaga é liberada ao desconectar. O envio de keep-alive usa ping de 15 s.
+O servidor envia um comentário inicial e pings a cada 15 segundos. O limite é de oito conexões por IP com chave de dashboard e uma por IP para os demais clientes. O painel conecta a `/api/events/estoque` no próprio servidor, que encaminha os eventos e autentica a consulta à API. Se a transmissão estiver indisponível, o painel consulta estoque e histórico periodicamente.
 
 ```bash
-curl -N -H "X-API-Key: $DASHBOARD_KEY" http://localhost:8000/events/estoque
+curl -N -H "X-API-Key: SUA_CHAVE_DASHBOARD" http://localhost:8000/events/estoque
 ```
 
-O consumo no dashboard (React Query + fallback para polling) é uma tarefa
-separada. Nos testes, `tests/test_sse.py` sobe um servidor real porque o
-`TestClient` do Starlette não suporta respostas SSE de duração indefinida.
+## Câmera e ferramentas locais
 
-## Simulação da ESP32 (sem hardware)
+### Firmware ESP32-S3-CAM
 
-O script `simular_esp32.py` reproduz o caminho completo da câmera: captura a
-foto (lê o JPEG), monta o **mesmo** `multipart/form-data` do firmware, envia por
-HTTP com o header `X-API-Key` e interpreta a resposta com as regras de
-bipes/mensagens seriais da ESP32. Por padrão ele sobe uma API local em segundo
-plano usando uma cópia temporária do banco, sem alterar `despensa.db`:
+Copie `firmware/secrets.h.example` para `firmware/secrets.h` e defina a URL completa de `/upload` e a chave `API_KEY_ESP32`. O endereço precisa ser acessível pela placa. Para a API no seu computador, use o IP dele na rede local, como `http://192.168.1.10:8000/upload`. Em HTTPS, configure o certificado raiz da cadeia usada pela API.
+
+Compile `firmware/esp32_cam.ino` com ArduinoJson 7 e WiFiManager. Conecte o botão entre o GPIO 42 e GND e grave o firmware na placa. Quando a placa precisar configurar o Wi-Fi, conecte-se à rede `ESP32-CAM-Setup` e abra <http://192.168.4.1>. A saída serial usa 921600 baud. Feche o monitor serial antes de abrir outro programa que usa a porta.
+
+### Prévia pelo USB
+
+O visualizador envia `FOTO` pela serial e mostra as imagens no navegador. As imagens ficam em memória e a prévia não envia uploads. O botão físico continua responsável pelo registro via Wi-Fi.
+
+```bash
+python3 -m serial.tools.list_ports
+python3 visualizador_camera.py --porta /dev/ttyACM0
+```
+
+Abra <http://127.0.0.1:5001>. Use a porta informada pelo sistema, como `COM3` no Windows ou uma porta `/dev/cu.usbmodem*` no macOS. `--porta-http` altera a porta local, e `--baud` deve corresponder ao firmware. A prévia também pode ser consultada em `/frame` (último JPEG) e `/status` (estado da captura).
+
+### Simulação sem hardware
 
 ```bash
 python3 simular_esp32.py imagens/miojo.jpg
 ```
 
-Para apontar para uma API já em execução (Docker, por exemplo):
+O simulador usa o mesmo formato multipart do firmware. Por padrão, inicia uma API local temporária na porta 8000 com o produto da imagem de exemplo. Use `--porta 8001` se a porta estiver ocupada, ou teste uma API em execução:
 
 ```bash
 python3 simular_esp32.py imagens/miojo.jpg \
-  --url http://localhost:8000/upload --chave SUA_CHAVE_LOCAL
+  --url http://localhost:8000/upload --chave SUA_CHAVE_ESP32
 ```
 
-Saída esperada para um produto já cadastrado: HTTP 200, `lido: true`,
-`acao: "contado"`, `quantidade` incrementada e a sequência "bip curto + longo".
-Para um produto novo, `--cadastrar` executa o fluxo completo (upload → `erro` →
-`PUT` → upload → `contado`):
+Para um código que continuar sem cadastro, `--cadastrar --nome "Nome do produto"` faz `PUT` e simula uma nova captura com o mesmo JPEG e outra sessão. Em uma API existente, os uploads e o cadastro modificam o estoque dessa API.
 
-```bash
-python3 simular_esp32.py imagens/leite.jpg --cadastrar \
-  --nome "Leite integral" --marca "Marca X" --conteudo "1 L"
-```
+### Scripts locais
 
-Os testes `tests/test_simulacao_esp32.py` e `tests/test_cadastro.py` cobrem o
-contrato HTTP e o fluxo upload → PUT → upload.
-
-## Scripts locais
-
-Os scripts de terminal continuam disponíveis para cadastro manual, leitura de
-imagens e consulta a fontes públicas. Use Python 3.10 ou superior; instale
-`zbar` (no macOS, `brew install zbar`) e as dependências:
+Use Python 3.10 ou superior e instale `zbar` (`brew install zbar` no macOS ou `sudo apt install libzbar0` no Debian/Ubuntu). Instale as dependências antes de rodar os scripts.
 
 ```bash
 pip install -r requirements.txt
-cp .env.example .env
-```
-
-Preencha no `.env` somente as credenciais dos serviços que pretende usar. O
-arquivo `.env` não deve ser compartilhado nem versionado.
-
-```bash
-# Leitor com Gemini (busca web e, opcionalmente, Google Imagens)
-python3 leitor_gemini.py imagens/miojo.jpg
-
-# Leitor com Groq e busca DuckDuckGo
-python3 leitor_groq.py imagens/miojo.jpg
-
-# Cadastro manual, sem IA
 python3 registro.py imagens/miojo.jpg
-
-# Consultas de EAN
+python3 leitor_gemini.py imagens/miojo.jpg
+python3 leitor_groq.py imagens/miojo.jpg
 python3 consulta_ean_imagem.py imagens/miojo.jpg
 python3 consulta_ean.py
-
-# Recepção de fotos por serial ou scanner local
-python3 recebe_foto.py
-python3 servidor_scanner.py
 ```
 
-Caminhos de imagem relativos são procurados primeiro no diretório atual e,
-depois, em `imagens/`.
+Os leitores de estoque em terminal usam `despensa.db` na raiz. Para Gemini e busca de imagens, configure as chaves opcionais `GEMINI_API_KEY`, `GOOGLE_CSE_KEY` e `GOOGLE_CSE_CX`. `SI5_API_TOKEN` e `SI5_API_URL` controlam a consulta opcional à SI5 nos scripts de EAN.
 
-### Credenciais opcionais
+`recebe_foto.py` é o receptor serial legado de firmwares que enviam fotos espontaneamente e cadastra no banco local. Para a prévia com o firmware atual, use `visualizador_camera.py`. `servidor_scanner.py` oferece um scanner legado em `/scan`, na porta 5000, sem autenticação. Reserve-o para desenvolvimento em rede confiável.
 
-- `GEMINI_API_KEY`: chave do [Google AI Studio](https://aistudio.google.com/apikey).
-- `GOOGLE_CSE_KEY` e `GOOGLE_CSE_CX`: busca de imagens via Custom Search.
-- `GROQ_API_KEY`: chave de [console.groq.com/keys](https://console.groq.com/keys).
-- `GROQ_MODEL` e `GROQ_API_URL`: modelo e endpoint Groq (opcionais).
-- `SI5_API_TOKEN` e `SI5_API_URL`: consulta opcional à API SI5 Global.
+## Testes
 
-Sem essas credenciais, as consultas públicas e o cadastro manual continuam
-disponíveis. O serviço local `servidor_scanner.py` roda na porta 5000 e não tem
-autenticação; use-o somente em uma rede confiável.
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements-dev.txt
+python3 -m pytest -q
+```
+
+Os testes usam SQLite temporário e respostas simuladas dos provedores. A suíte SSE abre um servidor HTTP local. Mantenha `.env`, `firmware/secrets.h`, bancos de trabalho e seus arquivos auxiliares fora dos commits.

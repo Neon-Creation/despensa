@@ -6,7 +6,7 @@ from pathlib import Path
 
 import requests
 from bs4 import BeautifulSoup
-from PIL import Image, ImageEnhance, ImageOps
+from PIL import Image, ImageEnhance, ImageFilter, ImageOps
 
 from zbar_compat import garantir_zbar
 
@@ -56,6 +56,28 @@ def ler_codigo_rapido_em_memoria(imagem: Image.Image) -> dict:
             if encontrados:
                 return encontrados
 
+    # Quando o código ocupa pouco espaço, amplie a região da mira do visualizador.
+    largura, altura = cinza.size
+    if largura < 320 or altura < 240:
+        return {}
+    centro = cinza.crop((largura // 8, altura // 6, largura * 7 // 8, altura * 5 // 6))
+    escala = min(2, 1600 / max(centro.size))
+    ampliado = centro.resize(
+        (round(centro.width * escala), round(centro.height * escala)), Image.Resampling.BICUBIC
+    )
+    realcado = ImageOps.autocontrast(ampliado, cutoff=1).filter(
+        ImageFilter.UnsharpMask(radius=1, percent=160, threshold=2)
+    )
+    for angulo in (0, -12, 12, -24, 24):
+        quadro = realcado
+        if angulo:
+            quadro = realcado.rotate(angulo, resample=Image.Resampling.BICUBIC, fillcolor=255)
+        encontrados = {
+            codigo.data.decode("utf-8", errors="replace"): codigo.type
+            for codigo in decode(quadro)
+        }
+        if encontrados:
+            return encontrados
     return {}
 
 

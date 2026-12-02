@@ -2,50 +2,48 @@
 
 import itertools
 import os
-import shutil
 import sys
-import tempfile
 from pathlib import Path
 
+import httpx
 import pytest
 
 RAIZ = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(RAIZ))
 
-BANCO_ORIGINAL = RAIZ / "despensa.db"
-BANCO_TESTE = Path(tempfile.gettempdir()) / "despensa_api_teste.db"
-
 os.environ.setdefault("API_KEY", "chave-teste-123")
 os.environ.setdefault("API_KEY_ESP32", "chave-teste-123")
 os.environ.setdefault("API_KEY_DASHBOARD", "chave-teste-123")
-os.environ["DATABASE_PATH"] = str(BANCO_TESTE)
+os.environ["COSMOS_API_TOKEN"] = ""
+os.environ["GROQ_API_KEY"] = ""
 
 from api.config import settings  # noqa: E402
 
-# Força o banco isolado mesmo que o .env defina DATABASE_PATH.
-settings.DATABASE_PATH = str(BANCO_TESTE)
 # Força chaves de teste para autenticação (sobrescreve valores do .env)
 settings.API_KEY_ESP32 = "chave-teste-123"
 settings.API_KEY_DASHBOARD = "chave-teste-123"
 
-from api.main import app  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
-
-def _copiar_banco():
-    """Recria o banco de teste a partir do banco do projeto."""
-    for sufixo in ("-wal", "-shm"):
-        caminho = Path(str(BANCO_TESTE) + sufixo)
-        if caminho.exists():
-            caminho.unlink()
-    shutil.copy(BANCO_ORIGINAL, BANCO_TESTE)
+from api.main import app  # noqa: E402
+from api.services.database import upsert_produto  # noqa: E402
+from api.services import produto_lookup  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
-def banco_limpo():
-    """Garante o mesmo estado inicial para cada teste."""
-    _copiar_banco()
-    yield
+def banco_limpo(tmp_path, monkeypatch):
+    """Cria um banco sintético por teste, com o código da imagem de exemplo."""
+    monkeypatch.setattr(settings, "DATABASE_PATH", str(tmp_path / "despensa.db"))
+    upsert_produto("7891079013373", "Macarrão instantâneo", quantidade=1)
+
+
+@pytest.fixture(autouse=True)
+def catalogos_isolados(monkeypatch):
+    transporte = httpx.MockTransport(lambda request: httpx.Response(404))
+    monkeypatch.setattr(
+        produto_lookup, "AsyncClient",
+        lambda **kwargs: httpx.AsyncClient(transport=transporte, **kwargs),
+    )
 
 
 _ips = itertools.count(1)

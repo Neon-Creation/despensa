@@ -14,6 +14,7 @@ import pytest
 import requests
 import uvicorn
 
+from api.config import settings
 from api.main import app
 from api.services import events
 
@@ -131,6 +132,17 @@ def test_sse_recebe_evento_apos_put(base_url):
 def test_sse_exige_api_key(base_url):
     resposta = requests.get(f"{base_url}/events/estoque", timeout=10)
     assert resposta.status_code == 401
+
+
+def test_sse_aceita_duas_abas_do_dashboard_no_mesmo_ip(base_url, monkeypatch):
+    monkeypatch.setattr(settings, "API_KEY_DASHBOARD", "dashboard-de-teste")
+    url = f"{base_url}/events/estoque"
+    headers = {"X-API-Key": "dashboard-de-teste"}
+    with requests.get(url, headers=headers, stream=True, timeout=5) as primeira:
+        with requests.get(url, headers=headers, stream=True, timeout=5) as segunda:
+            assert primeira.status_code == segunda.status_code == 200
+            assert _esperar(lambda: events.eventos.quantidade_inscritos == 2)
+    assert _esperar(lambda: events.eventos.quantidade_inscritos == 0)
 
 
 def test_sse_apenas_uma_conexao_por_cliente(base_url):

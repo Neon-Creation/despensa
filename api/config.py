@@ -3,6 +3,7 @@
 from pathlib import Path
 from typing import Optional
 
+from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # __file__ = <raiz>/api/config.py -> parent.parent = <raiz>
@@ -23,22 +24,27 @@ class Settings(BaseSettings):
     autenticada como ``esp32``. Isso mantém implantações existentes funcionando
     sem alteração de configuração.
 
-    Em produção, gere valores fortes com ``openssl rand -hex 32`` e defina as
-    três variáveis no ``.env`` (ou no ambiente do container).
+    Gere chaves específicas distintas com ``openssl rand -hex 32`` e
+    configure-as no ``.env`` ou no ambiente do container.
     """
 
     # Chave legada — usada como fallback quando as específicas não estão definidas.
-    API_KEY: str = "chave-teste-123"
+    API_KEY: str = ""
 
     # Chaves específicas por cliente (None = não configurada).
-    API_KEY_ESP32: str | None = None
-    API_KEY_DASHBOARD: str | None = None
+    API_KEY_ESP32: Optional[str] = None
+    API_KEY_DASHBOARD: Optional[str] = None
 
     DATABASE_PATH: str = "/data/despensa.db"
     HOST: str = "0.0.0.0"
     PORT: int = 8000
     LOG_LEVEL: str = "INFO"
     MAX_UPLOAD_MB: int = 5
+    COSMOS_API_TOKEN: Optional[SecretStr] = None
+    COSMOS_USER_AGENT: Optional[str] = None
+    GROQ_API_KEY: Optional[SecretStr] = None
+    GROQ_MODEL: str = "openai/gpt-oss-120b"
+    GROQ_API_URL: str = "https://api.groq.com/openai/v1/chat/completions"
 
     model_config = SettingsConfigDict(
         env_file=str(CAMINHO_ENV),

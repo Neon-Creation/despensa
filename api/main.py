@@ -1,27 +1,42 @@
 """Aplicação FastAPI: upload de fotos da ESP32 e healthcheck."""
 
 import logging
+from typing import Optional
 
-from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile, status
+from fastapi import (
+    Depends,
+    FastAPI,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    Request,
+    UploadFile,
+    status,
+)
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
+from starlette.concurrency import run_in_threadpool
 
 from api.auth import ClientInfo, verify_api_key, verify_sse_token
 from api.config import settings
 from api.schemas import (
     EanCodigo,
     EstoqueResponse,
+    LeituraResponse,
     ProdutoResponse,
+    ProdutoSugestao,
     ProdutoUpsert,
     UploadResponse,
 )
-from api.services.database import health_check_db
+from api.services.database import health_check_db, listar_leituras
 from api.services.estoque import get_estoque, get_produto, salvar_produto
 from api.services.events import eventos, resposta_estoque
+from api.services.produto_lookup import buscar_sugestao
 from api.services.scanner import processar_upload
 
 logger = logging.getLogger(__name__)
@@ -68,11 +83,12 @@ async def validacao_invalida(request: Request, exc: RequestValidationError):
     return await request_validation_exception_handler(request, exc)
 
 
-@app.post("/upload", response_model=UploadResponse)
+@app.post("/upload", response_model=UploadResponse, response_model_exclude_unset=True)
 @limiter.limit("10/minute")
 async def upload_foto(
     request: Request,
     file: UploadFile = File(...),
+    sessao: Optional[str] = Form(default=None, min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$"),
     client: ClientInfo = Depends(verify_api_key),
 ):
     """Recebe uma imagem JPEG, lê o EAN e atualiza a quantidade no banco.
@@ -102,7 +118,7 @@ async def upload_foto(
             detail=f"Arquivo excede {settings.MAX_UPLOAD_MB}MB",
         )
 
-    return processar_upload(conteudo)
+    return await processar_upload(conteudo, sessao)
 
 
 @app.get("/health")
@@ -143,6 +159,37 @@ async def obter_produto(
     return produto
 
 
+async def verify_dashboard(request: Request, client: ClientInfo = Depends(verify_api_key)) -> ClientInfo:
+    legado = not (settings.API_KEY_ESP32 or settings.API_KEY_DASHBOARD)
+    if client.client_type != "dashboard" and not legado:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Este endpoint é exclusivo do dashboard")
+    request.state.client_info = client
+    return client
+
+
+@app.get("/produto/{codigo}/sugestao", response_model=ProdutoSugestao, response_model_exclude_none=True)
+@limiter.limit("15/minute")
+async def sugerir_produto(request: Request, codigo: EanCodigo, client: ClientInfo = Depends(verify_dashboard)):
+    return await buscar_sugestao(codigo)
+
+
+@app.get("/produto/{codigo}/identificar-ia", response_model=ProdutoSugestao, response_model_exclude_none=True)
+@limiter.limit("6/minute")
+async def identificar_produto(request: Request, codigo: EanCodigo, client: ClientInfo = Depends(verify_dashboard)):
+    return await buscar_sugestao(codigo, usar_ia=True)
+
+
+@app.get("/leituras", response_model=list[LeituraResponse])
+@limiter.limit("30/minute")
+async def obter_leituras(
+    request: Request,
+    limit: int = Query(default=25, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    client: ClientInfo = Depends(verify_dashboard),
+):
+    return await run_in_threadpool(listar_leituras, limit, offset)
+
+
 @app.put("/produto/{codigo}", response_model=ProdutoResponse)
 @limiter.limit("30/minute")
 async def cadastrar_produto(
@@ -168,20 +215,21 @@ async def stream_estoque(
 ):
     """SSE: envia ``estoque-update`` quando a quantidade de um produto muda.
 
-    Limite de 1 conexão simultânea por cliente (por IP): uma nova conexão
-    enquanto a anterior estiver aberta recebe 429. A vaga é liberada quando o
-    cliente desconecta.
+    As abas do dashboard compartilham o IP do proxy e têm até oito conexões.
+    Outros clientes têm uma vaga por IP. Fechar a conexão libera a vaga.
 
     Autenticação via header ``X-API-Key`` ou query param ``token`` (para EventSource no browser).
     """
     request.state.client_info = client
     logger.info("sse_connect client_type=%s", client.client_type)
 
-    cliente = request.client.host if request.client else "unknown"
-    if not eventos.pode_conectar(cliente):
+    ip = request.client.host if request.client else "unknown"
+    cliente = f"{client.client_type}:{ip}"
+    limite = 8 if client.client_type == "dashboard" else 1
+    if not eventos.pode_conectar(cliente, limite):
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Já existe uma conexão SSE aberta para este cliente",
+            detail="Limite de conexão SSE atingido para este cliente",
         )
 
     eventos.registrar_conexao(cliente)
