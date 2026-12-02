@@ -6,7 +6,7 @@ from typing import Optional
 from api.schemas import EAN_PATTERN, EstoqueResponse, ProdutoResponse, ProdutoUpsert
 from api.services.database import (
     buscar_produto_por_codigo,
-    excluir_produto as excluir_produto_db,
+    excluir_produto_por_codigo,
     listar_todos_produtos,
 )
 from api.services.database import upsert_produto as upsert_produto_db
@@ -43,6 +43,8 @@ def salvar_produto(codigo: str, dados: ProdutoUpsert) -> ProdutoResponse:
         dados.conteudo,
         dados.foto_url,
         dados.quantidade,
+        origem=dados.origem,
+        alterar_origem="origem" in dados.model_fields_set,
     )
     if not produto:
         raise ValueError(f"Falha ao salvar o produto {codigo}")
@@ -57,11 +59,7 @@ def salvar_produto(codigo: str, dados: ProdutoUpsert) -> ProdutoResponse:
 
 
 def remover_produto(codigo: str) -> bool:
-    """Exclui um produto pelo EAN e publica o evento SSE para o dashboard."""
-    if re.fullmatch(EAN_PATTERN, codigo) is None:
-        raise ValueError(f"Código EAN inválido: {codigo!r}")
-
-    removido = excluir_produto_db(codigo)
-    if removido:
-        eventos.notificar(codigo=codigo, quantidade=0, acao="excluido")
-    return removido
+    if not excluir_produto_por_codigo(codigo):
+        return False
+    eventos.notificar(codigo=codigo, quantidade=0, acao="excluido")
+    return True

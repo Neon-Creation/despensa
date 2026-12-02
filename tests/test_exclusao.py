@@ -1,6 +1,7 @@
 """Testes da exclusão de produtos (somente dashboard)."""
 
 import sqlite3
+from pathlib import Path
 
 import pytest
 
@@ -13,9 +14,12 @@ EAN = "7891079013373"
 
 def _existe(codigo):
     with sqlite3.connect(settings.DATABASE_PATH) as conn:
-        return conn.execute(
-            "SELECT 1 FROM produtos WHERE codigo = ?", (codigo,)
-        ).fetchone() is not None
+        return (
+            conn.execute(
+                "SELECT 1 FROM produtos WHERE codigo = ?", (codigo,)
+            ).fetchone()
+            is not None
+        )
 
 
 def _delete(client, codigo=EAN, chave=CHAVE_DASHBOARD):
@@ -63,3 +67,26 @@ def test_exclusao_e_idempotente_no_estado(client):
     assert primeira.status_code == 200
     assert segunda.status_code == 404
     assert not _existe(EAN)
+
+
+def test_legacy_key_cannot_delete(client, monkeypatch):
+    monkeypatch.setattr(settings, "API_KEY_ESP32", None)
+    monkeypatch.setattr(settings, "API_KEY_DASHBOARD", None)
+    monkeypatch.setattr(settings, "API_KEY", "chave-legada-de-teste")
+    assert _delete(client, chave="chave-legada-de-teste").status_code == 403
+    assert _existe(EAN)
+
+
+def test_exclusao_preserva_historico_de_leituras(client):
+    envio = client.post(
+        "/upload",
+        headers={"X-API-Key": CHAVE_ESP32},
+        files={
+            "file": ("foto.jpg", Path("imagens/miojo.jpg").read_bytes(), "image/jpeg")
+        },
+    )
+    assert envio.json()["acao"] == "contado"
+    assert _delete(client).status_code == 200
+    leituras = client.get("/leituras", headers={"X-API-Key": CHAVE_DASHBOARD}).json()
+    assert leituras[0]["codigo"] == EAN
+    assert leituras[0]["produto_nome"] == envio.json()["produto"]

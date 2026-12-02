@@ -35,19 +35,20 @@ def _decodificar_variante(imagem: Image.Image) -> dict:
 def ler_codigo_rapido_em_memoria(imagem: Image.Image) -> dict:
     """Decodifica EANs de uma imagem PIL já carregada em memória.
 
-    Pipeline reforçada (a mesma do ``servidor_scanner.py``): cinza,
-    autocontraste, nitidez, recorte central ampliado e binarização. O recorte
-    vem primeiro porque é onde o código costuma estar quando o usuário aponta
-    a câmera. Só depois tenta-se o quadro inteiro e as rotações.
-
-    Nunca grava em disco. Retorna ``{codigo: tipo}`` com o primeiro código
-    encontrado ou ``{}`` se nenhum for detectado.
+    Tenta o quadro inteiro, depois o recorte central ampliado e as rotações.
+    Retorna os códigos da primeira variante em que a leitura funcionar, no
+    formato ``{codigo: tipo}``.
     """
     cinza = ImageOps.grayscale(imagem)
     nitida = ImageOps.autocontrast(cinza, cutoff=2)
     nitida = nitida.filter(ImageFilter.UnsharpMask(radius=2, percent=250, threshold=2))
 
-    variantes = [cinza, nitida]
+    contraste = ImageEnhance.Contrast(cinza).enhance(2)
+    variantes = [cinza, nitida, contraste, imagem]
+    for variante in variantes:
+        encontrados = _decodificar_variante(variante)
+        if encontrados:
+            return encontrados
 
     largura, altura = nitida.size
     caixa = (
@@ -62,21 +63,42 @@ def ler_codigo_rapido_em_memoria(imagem: Image.Image) -> dict:
             (recorte.width * 2, recorte.height * 2), Image.Resampling.BILINEAR
         )
         zoom = zoom.filter(ImageFilter.SHARPEN)
+        for variante in (zoom, zoom.point(lambda p: 255 if p > 115 else 0)):
+            encontrados = _decodificar_variante(variante)
+            if encontrados:
+                return encontrados
         variantes.append(zoom)
-        variantes.append(zoom.point(lambda p: 255 if p > 115 else 0))
-
-    for variante in variantes:
-        encontrados = _decodificar_variante(variante)
-        if encontrados:
-            return encontrados
 
     for angulo in (90, -90, 180):
-        for variante in variantes[:3]:
-            rotacionada = variante.rotate(angulo, expand=True, fillcolor=255)
+        for variante in variantes:
+            branco = (255, 255, 255) if variante.mode == "RGB" else 255
+            rotacionada = variante.rotate(angulo, expand=True, fillcolor=branco)
             encontrados = _decodificar_variante(rotacionada)
             if encontrados:
                 return encontrados
 
+    # Quando o código ocupa pouco espaço, amplie a região da mira do visualizador.
+    largura, altura = cinza.size
+    if largura < 320 or altura < 240:
+        return {}
+    centro = cinza.crop((largura // 8, altura // 6, largura * 7 // 8, altura * 5 // 6))
+    escala = min(2, 1600 / max(centro.size))
+    ampliado = centro.resize(
+        (round(centro.width * escala), round(centro.height * escala)), Image.Resampling.BICUBIC
+    )
+    realcado = ImageOps.autocontrast(ampliado, cutoff=1).filter(
+        ImageFilter.UnsharpMask(radius=1, percent=160, threshold=2)
+    )
+    for angulo in (0, -12, 12, -24, 24):
+        quadro = realcado
+        if angulo:
+            quadro = realcado.rotate(angulo, resample=Image.Resampling.BICUBIC, fillcolor=255)
+        encontrados = {
+            codigo.data.decode("utf-8", errors="replace"): codigo.type
+            for codigo in decode(quadro)
+        }
+        if encontrados:
+            return encontrados
     return {}
 
 

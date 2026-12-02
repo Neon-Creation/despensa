@@ -1,8 +1,11 @@
 #include "esp_camera.h"
+#include "esp_system.h"
+#include "esp_heap_caps.h"
 #include <WiFi.h>
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
 #include <ArduinoJson.h>
+#include <WiFiManager.h>
 #include "secrets.h"
 
 // --- PINOS INTERNOS DA CÂMERA (Freenove ESP32-S3-CAM) ---
@@ -27,20 +30,27 @@
 const int btnEntradaPin = 42; // Botão de Entrada (conectado ao GND)
 const int ledPin        = 2;  // LED indicador da placa
 const int buzzerPin = 21; // Defina o pino onde conectou o positivo (S) do buzzer ativo
-// --- DIRETÓRIO ONDE A FOTO FICARÁ ARMAZENADA NO NOTEBOOK ---
-// Ajuste este caminho se a pasta do projeto for movida.
-const char* CAMINHO_FOTO_NOTEBOOK = "C:/Users/Admin/Documents/github-projects/Projeto Xaxa/despensa/imagens/foto.jpg";
+// Referência relativa mantida no cabeçalho USB para leitores legados.
+// O visualizador só mantém o JPEG em memória e ignora este campo.
+const char* CAMINHO_FOTO_NOTEBOOK = "imagens/foto.jpg";
 
 // --- TIMEOUTS / RETRY ---
-const unsigned long WIFI_TIMEOUT_MS = 10000;
-const unsigned long HTTP_TIMEOUT_MS = 30000;
-const int WIFI_MAX_RETRY = 3;
+const unsigned long HTTP_TIMEOUT_MS = 15000;
+const unsigned long WIFI_RECONEXAO_MS = 15000;
+WiFiManager portalWiFi;
+bool wifiEsteveConectado = false;
+unsigned long ultimoWiFiConectado = 0;
 
-const unsigned long DEBOUNCE_MS = 1500; // Intervalo mínimo entre sessões de captura
+// USB só assume o botão com confirmação explícita e uma concessão renovável.
+const unsigned long USB_LEASE_MS = 30000;
+const unsigned long DEBOUNCE_MS = 1500;
+bool modoUSB = false;
+unsigned long ultimoContatoUSB = 0;
 unsigned long ultimoClique = 0;
-bool botaoPressionado = false; // Detecta borda de descida (botão ativo em LOW)
-void configurarCamera3MP() {
-  camera_config_t config;
+bool houveClique = false;
+bool travaLeitura = false; // Variável global para travar a câmera
+void configurarCamera() {
+  camera_config_t config = {};
   config.ledc_channel = LEDC_CHANNEL_0;
   config.ledc_timer   = LEDC_TIMER_0;
   config.pin_d0       = Y2_GPIO_NUM;
@@ -60,11 +70,11 @@ void configurarCamera3MP() {
   config.pin_pwdn     = PWDN_GPIO_NUM;
   config.pin_reset    = RESET_GPIO_NUM;
 
-  // Qualidade máxima da câmera 3MP (HDF3M-811 xR)
+  // XGA preserva mais detalhes das barras; aumenta o JPEG e o tempo de envio.
   config.xclk_freq_hz = 20000000;
   config.pixel_format = PIXFORMAT_JPEG;
-  config.frame_size   = FRAMESIZE_VGA;    // 640x480: suficiente para EAN e rápido pela USB
-  config.jpeg_quality = 12;                 // Equilíbrio entre nitidez das barras e tamanho do JPEG
+  config.frame_size   = FRAMESIZE_XGA;    // 1024x768
+  config.jpeg_quality = 10;             // Menor número = menor compressão
   config.fb_location  = CAMERA_FB_IN_PSRAM;
   config.grab_mode    = CAMERA_GRAB_LATEST;
   config.fb_count     = 2;
@@ -77,7 +87,7 @@ void configurarCamera3MP() {
 
   sensor_t * s = esp_camera_sensor_get();
   if (s) {
-    s->set_quality(s, 12);
+    s->set_quality(s, 10);
     s->set_sharpness(s, 2);
   }
 }
@@ -95,37 +105,36 @@ void bipLongo()   { bip(400); }
 void bipErroRede(){ bip(800); }
 
 // --- WIFI ---
-bool conectarWiFi() {
-  if (WiFi.status() == WL_CONNECTED) return true;
+void informarWiFiConectado() {
+  // Reduz o pico de corrente do rádio; pode reduzir o alcance da conexão.
+  WiFi.setTxPower(WIFI_POWER_11dBm);
+  Serial.print("WiFi conectado: ");
+  Serial.println(WiFi.localIP());
+}
 
-  for (int tentativa = 1; tentativa <= WIFI_MAX_RETRY; tentativa++) {
-    Serial.printf("WiFi: conectando (tentativa %d/%d)...\n", tentativa, WIFI_MAX_RETRY);
-    WiFi.mode(WIFI_STA);
-    // Reduz o pico de corrente do rádio (evita brownout com a câmera ligada).
-    WiFi.setTxPower(WIFI_POWER_11dBm);
-    WiFi.begin(WIFI_SSID, WIFI_PASS);
-
-    unsigned long inicio = millis();
-    while (WiFi.status() != WL_CONNECTED) {
-      if (millis() - inicio > WIFI_TIMEOUT_MS) break;
-      delay(500);
-    }
-
-    if (WiFi.status() == WL_CONNECTED) {
-      Serial.print("WiFi conectado: ");
-      Serial.println(WiFi.localIP());
-      return true;
-    }
+void conectarWiFi() {
+  if (!portalWiFi.getConfigPortalActive() && portalWiFi.autoConnect("ESP32-CAM-Setup")) {
+    informarWiFiConectado();
   }
-
-  Serial.println("WiFi: falha ao conectar.");
-  WiFi.disconnect(true);
-  return false;
 }
 
 // --- ENVIO HTTP(S) MULTIPART ---
-bool enviarFotoHTTP(camera_fb_t* fb, String& respostaJson) {
-  if (!conectarWiFi()) return false;
+// Uma sessão identifica um clique físico, incluindo a repetição do mesmo JPEG.
+String criarSessaoCaptura() {
+  uint32_t aleatorio[4];
+  esp_fill_random(aleatorio, sizeof(aleatorio));
+  char sessao[64];
+  snprintf(sessao, sizeof(sessao), "%012llx-%08lx%08lx%08lx%08lx",
+           (unsigned long long)ESP.getEfuseMac(),
+           (unsigned long)aleatorio[0], (unsigned long)aleatorio[1],
+           (unsigned long)aleatorio[2], (unsigned long)aleatorio[3]);
+  return String(sessao);
+}
+
+bool enviarFotoHTTP(camera_fb_t* fb, const String& sessao, String& respostaJson, int& httpCode) {
+  httpCode = 0;
+  respostaJson = "";
+  if (WiFi.status() != WL_CONNECTED) return false;
 
   const bool https = strncmp(API_URL, "https://", 8) == 0;
   const char* boundary = "ESP32CAMBoundary";
@@ -137,38 +146,40 @@ bool enviarFotoHTTP(camera_fb_t* fb, String& respostaJson) {
   if (https) {
     if (strlen(CA_CERT_ROOT) == 0) {
       Serial.println("ERRO: API_URL https exige CA_CERT_ROOT no secrets.h.");
-      WiFi.disconnect(true);
       return false;
     }
     clienteSeguro.setCACert(CA_CERT_ROOT);
+    clienteSeguro.setHandshakeTimeout(5);
     if (!http.begin(clienteSeguro, API_URL)) {
       Serial.println("ERRO: http.begin falhou.");
-      WiFi.disconnect(true);
       return false;
     }
   } else {
     if (!http.begin(clienteSimples, API_URL)) {
       Serial.println("ERRO: http.begin falhou.");
-      WiFi.disconnect(true);
       return false;
     }
   }
 
+  http.setConnectTimeout(5000);
   http.setTimeout(HTTP_TIMEOUT_MS);
   http.addHeader("X-API-Key", API_KEY);
   http.addHeader("Content-Type", String("multipart/form-data; boundary=") + boundary);
 
   String head = String("--") + boundary + "\r\n";
+  head += "Content-Disposition: form-data; name=\"sessao\"\r\n\r\n";
+  head += sessao + "\r\n--" + boundary + "\r\n";
   head += "Content-Disposition: form-data; name=\"file\"; filename=\"foto.jpg\"\r\n";
   head += "Content-Type: image/jpeg\r\n\r\n";
   const String tail = String("\r\n--") + boundary + "--\r\n";
 
   const size_t total = head.length() + fb->len + tail.length();
-  uint8_t* corpo = (uint8_t*)malloc(total);
+  // Guarda o JPEG multipart preferencialmente na PSRAM, preservando RAM de WiFi/TLS.
+  uint8_t* corpo = (uint8_t*)heap_caps_malloc(total, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!corpo) corpo = (uint8_t*)malloc(total);
   if (!corpo) {
     Serial.println("ERRO: sem memoria para montar o multipart.");
     http.end();
-    WiFi.disconnect(true);
     return false;
   }
 
@@ -180,7 +191,7 @@ bool enviarFotoHTTP(camera_fb_t* fb, String& respostaJson) {
   memcpy(corpo + offset, tail.c_str(), tail.length());
 
   Serial.printf("HTTP: enviando %u bytes...\n", (unsigned)total);
-  int httpCode = http.POST(corpo, total);
+  httpCode = http.POST(corpo, total);
 
   bool ok = false;
   if (httpCode > 0) {
@@ -194,7 +205,6 @@ bool enviarFotoHTTP(camera_fb_t* fb, String& respostaJson) {
 
   free(corpo);
   http.end();
-  WiFi.disconnect(true);
   return ok;
 }
 
@@ -204,152 +214,210 @@ void processarRespostaHTTP(const String& respostaJson) {
   DeserializationError erro = deserializeJson(doc, respostaJson);
 
   if (erro) {
-    Serial.printf("JSON invalido: %s\n", erro.c_str());
+    Serial.println("RESULTADO|RESPOSTA_INCERTA");
+    Serial.printf("JSON invalido: %s. Confira o estoque antes de repetir.\n", erro.c_str());
     bipErroRede();
     return;
   }
 
-  bool lido = doc["lido"] | false;
   const char* acao = doc["acao"] | "";
   const char* mensagem = doc["mensagem"] | "";
+  const char* codigo = doc["codigo"] | "";
+  const char* motivo = doc["motivo"] | "";
 
-  if (lido) {
+  // Ambiguidade nunca confirma estoque nem solicita reenvio automático.
+  if (strcmp(motivo, "ambiguo") == 0 || strcmp(acao, "ambiguo") == 0 || (doc["ambiguo"] | false)) {
+    Serial.println("RESULTADO|AMBIGUO");
+    Serial.println("Mais de um codigo: enquadre apenas um produto e pressione novamente.");
+    for (int i = 0; i < 4; i++) { bipCurto(); delay(80); }
+  } else if (!doc["lido"].is<bool>()) {
+    Serial.println("RESULTADO|RESPOSTA_INCERTA");
+    Serial.println("Resposta sem resultado valido. Confira o estoque antes de repetir.");
+    bipErroRede();
+  } else if (strcmp(motivo, "imagem_invalida") == 0 || strcmp(motivo, "nao_suportado") == 0) {
+    Serial.println("RESULTADO|IMAGEM_INVALIDA_OU_NAO_SUPORTADA");
+    bipLongo();
+  } else if (!doc["lido"].as<bool>()) {
+    Serial.println("RESULTADO|SEM_CODIGO");
+    for (int i = 0; i < 2; i++) { bipMedio(); delay(150); }
+  } else if (strlen(codigo) > 0 && strcmp(acao, "contado") == 0
+             && doc["quantidade"].is<int>() && doc["quantidade"].as<int>() > 0) {
+    travaLeitura = true;
     Serial.println("LIDO");
-
-    if (strcmp(acao, "contado") == 0) {
-      bipCurto();
-      bipLongo();
-      Serial.println("CADASTRADO");
-    } else if (strcmp(acao, "erro") == 0) {
-      // Produto novo nao cadastrado: 3 bipes curtos
-      for (int i = 0; i < 3; i++) {
-        bipCurto();
-        delay(80);
-      }
-      if (strlen(mensagem) > 0) Serial.println(mensagem);
-    }
+    bipCurto();
+    bipLongo();
+    Serial.println("CADASTRADO");
+    Serial.println("RESULTADO|CONTADO");
+  } else if (strlen(codigo) > 0 && strcmp(acao, "erro") == 0) {
+    travaLeitura = true;
+    Serial.println("LIDO");
+    Serial.println("RESULTADO|NAO_CADASTRADO");
+    for (int i = 0; i < 3; i++) { bipCurto(); delay(80); }
   } else {
-    // Foto recebida, mas nenhum codigo encontrado: 2 bipes medios
-    for (int i = 0; i < 2; i++) {
-      bipMedio();
-      delay(150);
-    }
-    if (strlen(mensagem) > 0) Serial.println(mensagem);
+    Serial.println("RESULTADO|RESPOSTA_INCERTA");
+    Serial.println("Resposta inesperada. Confira o estoque antes de repetir.");
+    bipErroRede();
   }
+  if (strlen(mensagem) > 0) Serial.println(mensagem);
 }
 
-// --- ENVIO SERIAL (fallback e captura de teste) ---
-void enviarFotoSerial(camera_fb_t* fb) {
-  Serial.printf("\nINICIO_FOTO|%s|%u\n", CAMINHO_FOTO_NOTEBOOK, (unsigned)fb->len);
-  Serial.write(fb->buf, fb->len);
-  Serial.println("\nFIM_FOTO");
-}
-
-void tirarFotoSerial() {
+void tirarFoto(bool somenteSerial) {
   digitalWrite(ledPin, HIGH);
 
+  // Descarta os dois buffers antigos antes de obter um quadro atual.
+  // Só um JPEG é enviado: quadros diferentes exigiriam confirmação no servidor.
+  for (int i = 0; i < 2; i++) {
+    camera_fb_t* antigo = esp_camera_fb_get();
+    if (antigo) esp_camera_fb_return(antigo);
+  }
   camera_fb_t* fb = esp_camera_fb_get();
-  if (fb) esp_camera_fb_return(fb);
-  fb = esp_camera_fb_get();
   if (!fb) {
     Serial.println("ERRO: Falha ao capturar a imagem.");
     digitalWrite(ledPin, LOW);
     return;
   }
 
-  enviarFotoSerial(fb);
-  esp_camera_fb_return(fb);
-  digitalWrite(ledPin, LOW);
-  Serial.println("FOTO_SERIAL_OK");
-}
-
-void tirarFoto() {
-  digitalWrite(ledPin, HIGH);
-
-  // Limpa o buffer antigo e captura a foto do momento exato do clique
-  camera_fb_t * fb = esp_camera_fb_get();
-  if (fb) esp_camera_fb_return(fb);
-
-  fb = esp_camera_fb_get();
-  if (!fb) {
-    Serial.println("ERRO: Falha ao capturar a imagem.");
-    digitalWrite(ledPin, LOW);
-    return;
-  }
-
-  // ===== TENTA HTTP PRIMEIRO =====
-  String respostaJson;
-  if (enviarFotoHTTP(fb, respostaJson)) {
-    processarRespostaHTTP(respostaJson);
+  if (!somenteSerial) {
+    const String sessao = criarSessaoCaptura();
+    String respostaJson;
+    int httpCode = 0;
+    bool recebido = enviarFotoHTTP(fb, sessao, respostaJson, httpCode);
+    // A API deduplica a sessão. Uma única repetição mantém imagem e chave iguais.
+    if (!recebido && (httpCode < 0 || httpCode >= 500)) {
+      Serial.println("HTTP: repetindo a mesma sessao uma unica vez...");
+      portalWiFi.process();
+      delay(600);
+      recebido = enviarFotoHTTP(fb, sessao, respostaJson, httpCode);
+    }
+    if (recebido) {
+      processarRespostaHTTP(respostaJson);
+    } else {
+      bipErroRede();
+      if (httpCode == 401 || httpCode == 403) {
+        Serial.println("RESULTADO|ERRO_AUTENTICACAO");
+      } else if (httpCode == 429) {
+        Serial.println("RESULTADO|LIMITE_REQUISICOES");
+      } else {
+        Serial.println("RESULTADO|ERRO_TRANSPORTE");
+      }
+      if (httpCode < 0 || httpCode >= 500) {
+        Serial.println("Resultado incerto: confira o estoque antes de pressionar novamente.");
+      } else {
+        Serial.println("Envio nao confirmado. Verifique WiFi e configuracao da API.");
+      }
+      // Não repassar a USB: a primeira tentativa pode já ter alterado o estoque.
+    }
     esp_camera_fb_return(fb);
     digitalWrite(ledPin, LOW);
     return;
   }
 
-  // ===== FALLBACK: SERIAL USB =====
-  bipErroRede();
-  Serial.println("HTTP indisponivel, usando serial USB...");
+  // FOTO é prévia USB: não envia à API nem altera o estoque.
+  // Mantém os três campos do cabeçalho aceitos pelos leitores existentes.
+  Serial.printf("\nINICIO_FOTO|%s|%u\n", CAMINHO_FOTO_NOTEBOOK, fb->len);
 
-  // Envia cabeçalho + bytes da imagem JPG diretamente pela porta USB
-  enviarFotoSerial(fb);
+  // Transfere os bytes da imagem JPG diretamente pela porta USB
+  Serial.write(fb->buf, fb->len);
+
+  Serial.println("\nFIM_FOTO");
 
   esp_camera_fb_return(fb);
   digitalWrite(ledPin, LOW);
+  Serial.println("FOTO_SERIAL_OK");
 }
 
 void setup() {
   pinMode(buzzerPin, OUTPUT);
   digitalWrite(buzzerPin, LOW); // Garante que o buzzer comece desligado
-  Serial.begin(921600); // Velocidade alta para transferir a foto de 3MP rápido via USB
+  Serial.begin(921600); // Mesma velocidade configurada no visualizador USB
   pinMode(btnEntradaPin, INPUT_PULLUP);
   pinMode(ledPin, OUTPUT);
   digitalWrite(ledPin, LOW);
 
-  configurarCamera3MP();
+  configurarCamera();
+  Serial.println("Camera XGA (1024x768) pronta. Botao 42: enviar; FOTO: previa USB.");
 
-  Serial.println("Camera pronta! Botao no pino 42 dispara o burst de fotos.");
-  Serial.println("Visualizador via USB: FOTO pede um frame; BOTAO inicia a rajada.");
+  portalWiFi.setConfigPortalBlocking(false);
+  portalWiFi.setConfigPortalTimeout(120);
+  portalWiFi.setConnectTimeout(20);
+  portalWiFi.setWiFiAutoReconnect(true);
+  portalWiFi.setAPCallback([](WiFiManager*) {
+    Serial.println("Conecte-se a ESP32-CAM-Setup e abra http://192.168.4.1");
+  });
+  conectarWiFi();
+}
+
+void selecionarModoUSB(bool ativo) {
+  const bool mudou = modoUSB != ativo;
+  modoUSB = ativo;
+  ultimoContatoUSB = millis();
+  // Trocar de modo com o botão pressionado não cria outro clique.
+  if (mudou && digitalRead(btnEntradaPin) == LOW) travaLeitura = true;
+  Serial.println(ativo ? "ACK|MODO_USB" : "ACK|MODO_WIFI");
 }
 
 void loop() {
+  if (modoUSB && millis() - ultimoContatoUSB >= USB_LEASE_MS) {
+    selecionarModoUSB(false);
+  }
+  if (portalWiFi.process()) informarWiFiConectado();
+
+  if (WiFi.status() == WL_CONNECTED) {
+    wifiEsteveConectado = true;
+    ultimoWiFiConectado = millis();
+  } else if (!modoUSB && wifiEsteveConectado && millis() - ultimoWiFiConectado >= WIFI_RECONEXAO_MS) {
+    wifiEsteveConectado = false;
+    conectarWiFi();
+  }
+
   if (Serial.available() > 0) {
     String comando = Serial.readStringUntil('\n');
     comando.trim();
-    
-    if (comando == "LIDO") {
-      // Bipe curto e agudo avisando que o código foi decodificado
-      digitalWrite(buzzerPin, HIGH);
-      delay(50); 
-      digitalWrite(buzzerPin, LOW);
+
+    if (comando == "MODO_USB") {
+      selecionarModoUSB(true);
     }
-    else if (comando == "CADASTRADO") {
-      // Bipe longo avisando que o produto foi salvo/contado
+    else if (comando == "MODO_WIFI") {
+      selecionarModoUSB(false);
+    }
+    else if (comando == "FOTO") {
+      tirarFoto(true);
+    }
+    else if (comando == "LIDO") {
+      travaLeitura = true;
+      // Bipe curto e agudo avisando que a câmera capturou o código
       digitalWrite(buzzerPin, HIGH);
-      delay(400); 
+      delay(50);
       digitalWrite(buzzerPin, LOW);
     }
     else if (comando == "ERRO") {
-      // Nenhum código encontrado nas fotos do burst: 2 bipes médios
       bipMedio();
       delay(150);
       bipMedio();
     }
-    else if (comando == "FOTO") {
-      // O PC pede um frame por vez; a captura em rajada é comandada por ele.
-      tirarFotoSerial();
+    else if (comando == "CADASTRADO") {
+      // Bipe longo avisando que o produto foi salvo no banco de dados
+      digitalWrite(buzzerPin, HIGH);
+      delay(400);
+      digitalWrite(buzzerPin, LOW);
     }
   }
 
-  // Botão do pino 42 (INPUT_PULLUP, ativo em LOW): apenas avisa o PC.
-  // O visualizador é quem tira as várias fotos e decide quando parar.
-  bool pressionado = (digitalRead(btnEntradaPin) == LOW);
-  if (pressionado && !botaoPressionado) {
-    botaoPressionado = true;
-    if (millis() - ultimoClique >= DEBOUNCE_MS) {
+  if (digitalRead(btnEntradaPin) == HIGH) {
+    travaLeitura = false;
+  }
+  else if (digitalRead(btnEntradaPin) == LOW && !travaLeitura) {
+    travaLeitura = true;
+    if (!houveClique || millis() - ultimoClique >= DEBOUNCE_MS) {
+      houveClique = true;
       ultimoClique = millis();
-      Serial.println("BOTAO");
+      if (modoUSB) {
+        Serial.println("BOTAO");
+      } else {
+        if (WiFi.status() != WL_CONNECTED) conectarWiFi();
+        tirarFoto(false);
+      }
     }
-  } else if (!pressionado) {
-    botaoPressionado = false;
+    delay(200);
   }
 }

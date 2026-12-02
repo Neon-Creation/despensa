@@ -73,6 +73,13 @@ class TestResolveClientType:
         settings.API_KEY = "legado-123"
         assert _resolve_client_type("legado-123") == "esp32"
 
+    def test_no_key_is_accepted_without_configuration(self):
+        settings.API_KEY_ESP32 = None
+        settings.API_KEY_DASHBOARD = None
+        settings.API_KEY = ""
+        assert _resolve_client_type("chave-teste-123") is None
+        assert _resolve_client_type("") is None
+
     def test_legacy_key_not_accepted_when_specific_keys_configured(self):
         """A chave legada não deve vazar quando as específicas estão definidas."""
         settings.API_KEY_ESP32 = "chave-esp32"

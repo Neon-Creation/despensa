@@ -1,29 +1,31 @@
-"""Captura fotos de teste pela ESP32-CAM via USB e salva em imagens/.
+"""Salva prévias JPEG via USB, sem selecionar modo USB nem alterar estoque.
 
-Uso:
-    python capturar_fotos.py [quantidade] [porta]
-
-Exemplo:
-    python capturar_fotos.py 3 COM5
+Uso: python capturar_fotos.py 3 --porta /dev/ttyACM0
+Também aceita ESP32_SERIAL_PORT, ESP32_SERIAL_BAUD e --saida.
 """
 
+import argparse
+import os
 import re
-import sys
 import time
-from datetime import datetime
+import uuid
 from pathlib import Path
 
 import serial
 
-PORTA_PADRAO = "COM5"
+RAIZ = Path(__file__).resolve().parent
 BAUD_RATE = 921600
-PASTA_SAIDA = Path(__file__).resolve().parent / "imagens"
+PASTA_SAIDA = RAIZ / "generated" / "fotos-teste"
+MAX_JPEG_BYTES = 5 * 1024 * 1024
 
 
-def ler_exatamente(ser, tamanho):
-    """Lê ``tamanho`` bytes da serial, mesmo que venham em pedaços."""
+def ler_exatamente(ser, tamanho, limite=None):
+    """Lê um JPEG em partes, com prazo total limitado."""
+    limite = limite if limite is not None else time.monotonic() + 20
     dados = bytearray()
     while len(dados) < tamanho:
+        if time.monotonic() >= limite:
+            raise TimeoutError("timeout lendo os bytes da imagem")
         parte = ser.read(tamanho - len(dados))
         if not parte:
             raise TimeoutError("timeout lendo os bytes da imagem")
@@ -31,51 +33,65 @@ def ler_exatamente(ser, tamanho):
     return bytes(dados)
 
 
-def capturar(ser, indice, total):
+def capturar(ser, indice, total, pasta=None):
     print(f"[{indice}/{total}] solicitando foto...")
     ser.reset_input_buffer()
     ser.write(b"FOTO\n")
     ser.flush()
-
-    tamanho = None
-    while tamanho is None:
+    limite = time.monotonic() + 20
+    while time.monotonic() < limite:
         linha = ser.readline()
-        if b"INICIO_FOTO" in linha:
-            texto = linha.decode("utf-8", errors="ignore")
-            match = re.search(r"INICIO_FOTO\|[^|]*\|(\d+)", texto)
-            if not match:
-                raise ValueError(f"cabecalho invalido: {texto!r}")
+        match = re.search(rb"INICIO_FOTO\|[^|]*\|(\d+)", linha)
+        if match:
             tamanho = int(match.group(1))
-
-    dados = ler_exatamente(ser, tamanho)
-
-    # Aguarda o fim da transferencia antes de enviar o proximo comando.
-    while b"FIM_FOTO" not in ser.readline():
-        pass
-
-    PASTA_SAIDA.mkdir(parents=True, exist_ok=True)
-    nome = f"foto_teste_{datetime.now():%Y%m%d_%H%M%S}_{indice:02d}.jpg"
-    destino = PASTA_SAIDA / nome
-    destino.write_bytes(dados)
-
-    ok = dados[:2] == b"\xff\xd8" and dados[-2:] == b"\xff\xd9"
-    print(f"[{indice}/{total}] salvo: {destino} ({len(dados)} bytes, JPEG {'valido' if ok else 'INVALIDO'})")
+            break
+    else:
+        raise TimeoutError("a placa não respondeu ao comando FOTO")
+    if not 4 <= tamanho <= MAX_JPEG_BYTES:
+        raise ValueError("tamanho de JPEG inválido")
+    dados = ler_exatamente(ser, tamanho, limite)
+    while time.monotonic() < limite:
+        if ser.readline().strip() == b"FIM_FOTO":
+            break
+    else:
+        raise TimeoutError("FIM_FOTO não recebido")
+    if dados[:2] != b"\xff\xd8" or dados[-2:] != b"\xff\xd9":
+        raise ValueError("JPEG inválido; nenhuma foto foi salva")
+    pasta = Path(pasta) if pasta is not None else PASTA_SAIDA
+    pasta.mkdir(parents=True, exist_ok=True)
+    destino = pasta / f"foto_teste_{uuid.uuid4().hex}_{indice:02d}.jpg"
+    with destino.open("xb") as arquivo:
+        arquivo.write(dados)
+    print(f"[{indice}/{total}] salvo: {destino} ({len(dados)} bytes)")
     return destino
 
 
-def main():
-    total = int(sys.argv[1]) if len(sys.argv) > 1 else 3
-    porta = sys.argv[2] if len(sys.argv) > 2 else PORTA_PADRAO
-
-    print(f"Abrindo {porta} a {BAUD_RATE} baud...")
-    with serial.Serial(porta, BAUD_RATE, timeout=15) as ser:
-        time.sleep(3)  # a abertura da porta reseta a ESP32
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("quantidade", nargs="?", type=int, default=3)
+    parser.add_argument("porta", nargs="?")
+    parser.add_argument("--porta", dest="porta_opcao")
+    parser.add_argument("--saida", type=Path)
+    args = parser.parse_args(argv)
+    porta = args.porta_opcao or args.porta or os.environ.get("ESP32_SERIAL_PORT")
+    if not porta:
+        parser.error("informe --porta ou ESP32_SERIAL_PORT")
+    if not 1 <= args.quantidade <= 100:
+        parser.error("quantidade deve estar entre 1 e 100")
+    pasta = args.saida or Path(os.environ.get("ESP32_FOTOS_DIR", PASTA_SAIDA))
+    fixtures = (RAIZ / "imagens").resolve()
+    if pasta.resolve() == fixtures or fixtures in pasta.resolve().parents:
+        parser.error("use uma pasta de saída fora de imagens/ (fixtures)")
+    baud = int(os.environ.get("ESP32_SERIAL_BAUD", BAUD_RATE))
+    print(f"Abrindo {porta} a {baud} baud...")
+    with serial.Serial(porta, baud, timeout=1, write_timeout=3) as ser:
+        time.sleep(3)
         ser.reset_input_buffer()
-        for indice in range(1, total + 1):
-            capturar(ser, indice, total)
-            if indice < total:
+        for indice in range(1, args.quantidade + 1):
+            capturar(ser, indice, args.quantidade, pasta)
+            if indice < args.quantidade:
                 time.sleep(2)
-    print("Concluido.")
+    print("Concluído; o comando FOTO não altera o estoque.")
 
 
 if __name__ == "__main__":

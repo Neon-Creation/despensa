@@ -1,12 +1,30 @@
 """Modelos Pydantic da API."""
 
-from typing import Annotated, List, Optional
+from datetime import datetime
+from typing import Annotated, List, Literal, Optional
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field, field_validator
 
 # EAN-8, UPC-A/EAN-13 e EAN-14: de 8 a 14 dígitos numéricos.
 EAN_PATTERN = r"^[0-9]{8,14}$"
 EanCodigo = Annotated[str, Field(pattern=EAN_PATTERN)]
+OrigemProduto = Literal["Open Food Facts", "UPCitemdb", "Cosmos", "Groq", "manual"]
+MotivoLeitura = Literal["nao_cadastrado", "sem_codigo", "ambiguo", "nao_suportado", "imagem_invalida", "erro_leitura"]
+StatusSugestao = Literal["encontrado", "nao_encontrado", "erro", "invalido", "indisponivel"]
+
+
+def url_publica(valor: Optional[str]) -> Optional[str]:
+    """Aceita URLs HTTP(S) absolutas para exibição no dashboard."""
+    if not valor or any(ord(caractere) <= 32 for caractere in valor):
+        return None
+    try:
+        url = urlsplit(valor)
+        if url.scheme in ("http", "https") and url.hostname and not (url.username or url.password):
+            return valor
+    except ValueError:
+        pass
+    return None
 
 
 class UploadResponse(BaseModel):
@@ -15,28 +33,16 @@ class UploadResponse(BaseModel):
     lido: bool
     codigo: Optional[str] = None
     produto: Optional[str] = None
-    acao: Optional[str] = None  # "contado" | "cadastrado" | "erro"
+    acao: Optional[str] = None  # "contado" | "erro"
     quantidade: Optional[int] = None
     mensagem: Optional[str] = None
-    origem: Optional[str] = None  # fonte que identificou o produto automaticamente
+    motivo: Optional[MotivoLeitura] = None
+    origem: Optional[str] = None
 
 
 class ExclusaoResponse(BaseModel):
-    """Resultado da exclusão de um produto."""
-
     codigo: EanCodigo
     excluido: bool = True
-
-
-class SugestaoResponse(BaseModel):
-    """Dados encontrados automaticamente para um EAN ainda não cadastrado."""
-
-    encontrado: bool
-    nome: Optional[str] = None
-    marca: Optional[str] = None
-    conteudo: Optional[str] = None
-    foto_url: Optional[str] = None
-    origem: Optional[str] = None
 
 
 class ProdutoUpsert(BaseModel):
@@ -47,6 +53,7 @@ class ProdutoUpsert(BaseModel):
     conteudo: Optional[str] = Field(default=None, max_length=200)
     foto_url: Optional[str] = Field(default=None, max_length=500)
     quantidade: Optional[int] = Field(default=None, ge=0)
+    origem: Optional[OrigemProduto] = None
 
     @field_validator("nome")
     @classmethod
@@ -56,10 +63,19 @@ class ProdutoUpsert(BaseModel):
             raise ValueError("O nome não pode ficar vazio")
         return valor
 
-    @field_validator("marca", "conteudo", "foto_url")
+    @field_validator("marca", "conteudo")
     @classmethod
     def limpar_texto(cls, valor: Optional[str]) -> Optional[str]:
         return valor.strip() if valor else valor
+
+    @field_validator("foto_url")
+    @classmethod
+    def validar_foto_url(cls, valor: Optional[str]) -> Optional[str]:
+        if valor is None or not valor.strip():
+            return None
+        if not url_publica(valor.strip()):
+            raise ValueError("Use uma URL HTTP ou HTTPS para a foto")
+        return valor.strip()
 
 
 class ProdutoResponse(BaseModel):
@@ -70,6 +86,8 @@ class ProdutoResponse(BaseModel):
     marca: Optional[str] = None
     conteudo: Optional[str] = None
     quantidade: int
+    foto_url: Optional[str] = None
+    origem: Optional[str] = None
 
 
 class EstoqueResponse(BaseModel):
@@ -81,3 +99,32 @@ class EstoqueResponse(BaseModel):
 
     produtos: List[ProdutoResponse]
     total: int = Field(..., description="Número de produtos únicos cadastrados")
+
+
+class LeituraResponse(BaseModel):
+    id: int
+    timestamp: datetime
+    codigo: Optional[EanCodigo] = None
+    produto_nome: Optional[str] = None
+    acao: Literal["contado", "cadastrado_automaticamente", MotivoLeitura]
+    quantidade_apos: Optional[int] = None
+    lido: bool
+    origem: Optional[str] = None
+
+
+class FonteSugestao(BaseModel):
+    origem: OrigemProduto
+    status: StatusSugestao
+    motivo: str
+    url: Optional[str] = None
+
+
+class ProdutoSugestao(BaseModel):
+    encontrado: bool = False
+    nome: Optional[str] = None
+    marca: Optional[str] = None
+    conteudo: Optional[str] = None
+    foto_url: Optional[str] = None
+    origem: Optional[OrigemProduto] = None
+    status: StatusSugestao
+    fontes: list[FonteSugestao] = Field(default_factory=list)

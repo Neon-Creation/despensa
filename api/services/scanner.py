@@ -2,171 +2,153 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import logging
-import threading
-import time
+import re
 
-from PIL import Image, ImageOps
+from PIL import Image, ImageOps, UnidentifiedImageError
+from starlette.concurrency import run_in_threadpool
 
 from api.config import settings
 from api.services.database import (
-    inserir_se_novo,
-    produto_existe,
-    registrar_ou_contar_retorna,
+    obter_leitura_sessao,
+    registrar_leitura,
+    tem_cadastro_para_leitura,
 )
 from api.services.events import eventos
-from api.services.produto_lookup import identificar_produto
+from api.services.gtin import gtin_normalizado
+from api.services.produto_lookup import buscar_sugestao
 from comum import ler_codigo_rapido_em_memoria
 
 logger = logging.getLogger(__name__)
-
-TTL_SESSAO_S = 120
-
-
-class CacheSessao:
-    """Evita contar duas vezes a mesma sessão de captura (burst ou retry)."""
-
-    def __init__(self, ttl: float = TTL_SESSAO_S) -> None:
-        self._ttl = ttl
-        self._dados: dict[str, tuple[float, dict]] = {}
-        self._trava = threading.Lock()
-
-    def obter(self, chave: str) -> dict | None:
-        with self._trava:
-            item = self._dados.get(chave)
-            if item is None:
-                return None
-            registrado, resultado = item
-            if time.monotonic() - registrado > self._ttl:
-                del self._dados[chave]
-                return None
-            return resultado
-
-    def guardar(self, chave: str, resultado: dict) -> None:
-        with self._trava:
-            agora = time.monotonic()
-            for antiga, (registrado, _) in list(self._dados.items()):
-                if agora - registrado > self._ttl:
-                    del self._dados[antiga]
-            self._dados[chave] = (agora, resultado)
+TIPOS_GTIN = {"EAN8": 8, "UPCA": 12, "EAN13": 13, "EAN14": 14}
+TEMPO_BUSCA_AUTOMATICA = 12.0
+RESULTADOS_COM_ESTOQUE = ("contado", "cadastrado_automaticamente")
 
 
-cache_sessao = CacheSessao()
-
-
-def processar_upload(conteudo_bytes: bytes, sessao: str | None = None) -> dict:
-    """Decodifica o EAN, identifica o produto quando novo e contabiliza.
-
-    Nunca grava a imagem em disco: tudo é processado em memória. O campo
-    ``_agendar_groq`` é sinal interno para o endpoint agendar a fonte lenta em
-    background; ele é removido antes da resposta HTTP.
-    """
+def _ler_codigo(conteudo_bytes: bytes) -> tuple[str | None, str | None, str | None]:
     try:
-        imagem = Image.open(io.BytesIO(conteudo_bytes))
-        imagem = ImageOps.exif_transpose(imagem).convert("RGB")
-    except Exception as exc:
-        return {"lido": False, "mensagem": f"Imagem inválida: {exc}"}
+        with Image.open(io.BytesIO(conteudo_bytes)) as imagem_original:
+            imagem = ImageOps.exif_transpose(imagem_original).convert("RGB")
+    except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError):
+        return None, "imagem_invalida", "Imagem inválida"
 
-    codigos = ler_codigo_rapido_em_memoria(imagem)
+    try:
+        codigos = ler_codigo_rapido_em_memoria(imagem)
+    except Exception:
+        logger.exception("Falha no decodificador de código de barras")
+        return None, "erro_leitura", "Falha ao interpretar a imagem"
     if not codigos:
-        return {"lido": False, "mensagem": "Nenhum código de barras encontrado"}
+        return None, "sem_codigo", "Nenhum código de barras encontrado"
 
-    codigo = next(iter(codigos))
-
-    if sessao:
-        anterior = cache_sessao.obter(sessao)
-        if anterior is not None:
-            logger.info("sessão %s repetida; reaproveitando resultado", sessao)
-            return anterior
-
-    info = None
-    agendar_groq = False
-    if not produto_existe(codigo):
-        info = identificar_produto(codigo)
-        if not info and settings.PRODUTO_LOOKUP_GROQ:
-            agendar_groq = True
-
-    resultado = registrar_ou_contar_retorna(codigo, info=info)
-    resposta = {"lido": True, "codigo": codigo, **resultado}
-
-    if resultado.get("acao") == "contado":
-        eventos.notificar(
-            codigo=codigo,
-            quantidade=resultado["quantidade"],
-            acao="incrementado",
+    candidatos = {}
+    for codigo, tipo in codigos.items():
+        gtin = gtin_normalizado(codigo)
+        nativo = (
+            tipo in TIPOS_GTIN
+            and re.fullmatch(r"[0-9]+", codigo)
+            and len(codigo) == TIPOS_GTIN[tipo]
         )
-    elif resultado.get("acao") == "cadastrado":
-        eventos.notificar(
-            codigo=codigo,
-            quantidade=resultado["quantidade"],
-            acao="cadastrado",
+        generico = gtin and (
+            tipo in {"CODE39", "CODE128"}
+            or (tipo in {"I25", "ITF"} and len(codigo) == 14)
         )
-    elif resultado.get("acao") == "erro":
-        eventos.notificar_produto_nao_cadastrado(codigo)
+        if nativo or generico:
+            chave = gtin or codigo
+            if chave not in candidatos or nativo:
+                candidatos[chave] = codigo
 
-    if agendar_groq:
-        resposta["_agendar_groq"] = True
+    if not candidatos:
+        return None, "nao_suportado", "O código encontrado não é um GTIN suportado"
+    if len(candidatos) > 1:
+        return None, "ambiguo", "Mais de um GTIN encontrado na imagem"
+    return next(iter(candidatos.values())), None, None
 
-    if sessao:
-        cache_sessao.guardar(sessao, resposta)
+
+async def _identificar_automaticamente(codigo: str):
+    # O orçamento inclui a retentativa e cabe no tempo de resposta da ESP32.
+    relogio = asyncio.get_running_loop()
+    limite = relogio.time() + min(settings.PRODUTO_LOOKUP_TIMEOUT_S, TEMPO_BUSCA_AUTOMATICA)
+    try:
+        for tentativa in range(2):
+            sugestao = await asyncio.wait_for(
+                buscar_sugestao(codigo, usar_ia=True), limite - relogio.time()
+            )
+            if sugestao.encontrado:
+                return sugestao, None
+            falha_temporaria = sugestao.status == "erro" or any(
+                fonte.status == "erro" for fonte in sugestao.fontes
+            )
+            if not falha_temporaria:
+                if sugestao.status == "indisponivel":
+                    return None, "Produto não cadastrado. A IA está indisponível. Preencha os dados no dashboard."
+                return None, None
+            if tentativa == 0 and relogio.time() + 0.35 < limite:
+                await asyncio.sleep(0.35)
+            else:
+                break
+    except asyncio.TimeoutError:
+        pass
+    return None, "Produto não cadastrado. Uma fonte ficou indisponível durante a busca. Preencha os dados no dashboard."
+
+
+def _resposta(leitura: dict, sessao: str | None) -> dict:
+    motivo = leitura["acao"]
+    resposta = {
+        "lido": bool(leitura["lido"]),
+        "codigo": leitura["codigo"],
+        "produto": leitura["produto_nome"],
+        "acao": "erro"
+        if motivo == "nao_cadastrado"
+        else "contado"
+        if motivo in RESULTADOS_COM_ESTOQUE
+        else None,
+        "quantidade": 0 if motivo == "nao_cadastrado" else leitura["quantidade_apos"],
+        "mensagem": leitura["mensagem"],
+    }
+    if leitura["origem"] is not None:
+        resposta["origem"] = leitura["origem"]
+    if motivo not in RESULTADOS_COM_ESTOQUE and (
+        sessao or motivo not in ("sem_codigo", "imagem_invalida")
+    ):
+        resposta["motivo"] = motivo
     return resposta
 
 
-_groq_em_andamento: set[str] = set()
-_groq_trava = threading.Lock()
+async def processar_upload(conteudo_bytes: bytes, sessao: str | None = None) -> dict:
+    """Identifica produtos novos antes de pedir cadastro manual."""
+    if sessao:
+        anterior = await run_in_threadpool(obter_leitura_sessao, sessao)
+        if anterior:
+            return _resposta(anterior, sessao)
 
-
-def identificar_groq_em_background(codigo: str) -> None:
-    """Tenta o Groq para um EAN não identificado e cadastra se encontrar.
-
-    Rodada via ``BackgroundTasks``. Publica eventos SSE no início, no sucesso
-    e na falha, para que o dashboard possa mostrar e remover o card de
-    "identificando" sem ficar preso. Bursts com o mesmo EAN não disparam
-    tarefas duplicadas enquanto uma já está em andamento.
-    """
-    from api.services.produto_lookup import identificar_com_groq
-
-    with _groq_trava:
-        if codigo in _groq_em_andamento:
-            logger.info("identificação de %s já em andamento", codigo)
-            return
-        _groq_em_andamento.add(codigo)
-
-    try:
-        if produto_existe(codigo):
-            eventos.notificar_produto_identificado(
-                codigo, {"origem": "Banco local", "nome": ""}
+    codigo, motivo, mensagem = await run_in_threadpool(_ler_codigo, conteudo_bytes)
+    sugestao = None
+    codigo_em_busca = None
+    if codigo and settings.PRODUTO_LOOKUP_ATIVO and not await run_in_threadpool(tem_cadastro_para_leitura, codigo):
+        codigo_em_busca = codigo
+        eventos.notificar_produto_identificando(codigo)
+        sugestao, mensagem = await _identificar_automaticamente(codigo)
+    leitura, nova = await run_in_threadpool(
+        registrar_leitura, sessao=sessao, codigo=codigo, motivo=motivo,
+        mensagem=mensagem, sugestao=sugestao,
+    )
+    if nova:
+        codigo = leitura["codigo"]
+        motivo = leitura["acao"]
+        if motivo in RESULTADOS_COM_ESTOQUE:
+            eventos.notificar(
+                codigo=codigo,
+                quantidade=leitura["quantidade_apos"],
+                acao="cadastrado" if motivo == "cadastrado_automaticamente" else "incrementado",
             )
-            return
-
-        info = identificar_com_groq(codigo)
-        if not info or not info.get("nome"):
-            logger.info("Groq não identificou o EAN %s", codigo)
+            if codigo_em_busca:
+                eventos.notificar_produto_identificado(
+                    codigo_em_busca, {"nome": leitura["produto_nome"], "origem": leitura["origem"]}
+                )
+        elif motivo == "nao_cadastrado":
+            eventos.notificar_produto_nao_cadastrado(codigo)
             eventos.notificar_produto_nao_identificado(codigo)
-            return
-
-        salvo = inserir_se_novo(
-            codigo,
-            info["nome"],
-            info.get("marca"),
-            info.get("conteudo"),
-            info.get("foto_url"),
-        )
-        if not salvo:
-            eventos.notificar_produto_nao_identificado(codigo)
-            return
-
-        logger.info("EAN %s identificado em background por %s", codigo, info.get("origem"))
-        eventos.notificar(
-            codigo=codigo,
-            quantidade=salvo["quantidade"],
-            acao="cadastrado",
-        )
-        eventos.notificar_produto_identificado(codigo, info)
-    except Exception as exc:
-        logger.warning("falha na identificação em background de %s: %s", codigo, exc)
-        eventos.notificar_produto_nao_identificado(codigo)
-    finally:
-        with _groq_trava:
-            _groq_em_andamento.discard(codigo)
+        eventos.notificar_leitura(leitura)
+    return _resposta(leitura, sessao)

@@ -2,6 +2,8 @@
 
 import os
 import time
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import serial
 from PIL import Image, ImageEnhance, ImageOps
@@ -13,7 +15,7 @@ decode = garantir_zbar()
 from comum import registrar_ou_contar
 
 # --- CONFIGURAÇÕES ---
-PORTA_SERIAL = '/dev/ttyACM0'
+PORTA_SERIAL = os.environ.get("ESP32_SERIAL_PORT", "/dev/ttyACM0")
 BAUD_RATE = 921600
 
 
@@ -74,19 +76,21 @@ def iniciar_scanner():
                     partes = texto.split('|')
 
                     if len(partes) >= 3:
-                        caminho_arquivo = partes[1]
                         tamanho_foto = int(partes[2])
+                        if not 4 <= tamanho_foto <= 5 * 1024 * 1024:
+                            continue
 
-                        # Lê a imagem da porta serial e salva
                         dados_imagem = ser.read(tamanho_foto)
-                        os.makedirs(os.path.dirname(caminho_arquivo), exist_ok=True)
-                        with open(caminho_arquivo, 'wb') as f:
-                            f.write(dados_imagem)
+                        if len(dados_imagem) != tamanho_foto:
+                            continue
 
                         print(".", end="", flush=True)
 
-                        # Tenta ler o código na foto recém-chegada
-                        codigos = ler_codigo_rapido(caminho_arquivo)
+                        # O caminho informado pela placa é parte do protocolo legado.
+                        with TemporaryDirectory(prefix="despensa-serial-") as temporario:
+                            caminho_arquivo = Path(temporario) / "foto.jpg"
+                            caminho_arquivo.write_bytes(dados_imagem)
+                            codigos = ler_codigo_rapido(caminho_arquivo)
 
                         if codigos:
                             # 1. Trava a câmera e dá o bipe curto de "lido"

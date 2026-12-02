@@ -16,7 +16,8 @@ import uvicorn
 
 from api.config import settings
 from api.main import app
-from api.services import events, produto_lookup, scanner
+from api.schemas import ProdutoSugestao
+from api.services import events, scanner
 
 CHAVE = "chave-teste-123"
 CHAVE_DASHBOARD = "chave-dashboard-teste"
@@ -147,11 +148,10 @@ def test_sse_recebe_cadastro_automatico(base_url, monkeypatch):
     monkeypatch.setattr(
         scanner, "ler_codigo_rapido_em_memoria", lambda imagem: {ean: "EAN13"}
     )
-    monkeypatch.setattr(
-        scanner,
-        "identificar_produto",
-        lambda codigo: {"nome": "Produto Identificado", "origem": "Open Food Facts"},
-    )
+    async def buscar(codigo, *, usar_ia):
+        return ProdutoSugestao(encontrado=True, status="encontrado", nome="Produto Identificado", origem="Open Food Facts")
+
+    monkeypatch.setattr(scanner, "buscar_sugestao", buscar)
 
     with requests.get(
         f"{base_url}/events/estoque",
@@ -162,7 +162,7 @@ def test_sse_recebe_cadastro_automatico(base_url, monkeypatch):
         assert resposta.status_code == 200
         assert _esperar(lambda: events.eventos.quantidade_inscritos == 1)
         upload = _upload(base_url)
-        assert upload.json()["acao"] == "cadastrado"
+        assert upload.json()["acao"] == "contado"
         evento = _proximo_evento(resposta.iter_lines(decode_unicode=True))
 
     assert evento["codigo"] == ean
@@ -226,8 +226,14 @@ def _proximo_evento_nomeado(linhas, nome, timeout=8.0):
     raise AssertionError(f"evento {nome} não recebido")
 
 
-def test_sse_recebe_inicio_e_falha_da_identificacao(base_url):
-    ean = "7899999999996"
+def test_sse_recebe_inicio_e_falha_da_identificacao(base_url, monkeypatch):
+    ean = "0036000291452"
+    monkeypatch.setattr(scanner, "ler_codigo_rapido_em_memoria", lambda imagem: {ean: "EAN13"})
+
+    async def buscar(codigo, *, usar_ia):
+        return ProdutoSugestao(status="nao_encontrado")
+
+    monkeypatch.setattr(scanner, "buscar_sugestao", buscar)
     with requests.get(
         f"{base_url}/events/estoque",
         headers={"X-API-Key": CHAVE},
@@ -236,26 +242,24 @@ def test_sse_recebe_inicio_e_falha_da_identificacao(base_url):
     ) as resposta:
         assert resposta.status_code == 200
         assert _esperar(lambda: events.eventos.quantidade_inscritos == 1)
-        events.eventos.notificar_produto_identificando(ean)
-        events.eventos.notificar_produto_nao_identificado(ean)
+        assert _upload(base_url).json()["acao"] == "erro"
         linhas = resposta.iter_lines(decode_unicode=True)
         inicio = _proximo_evento_nomeado(linhas, "produto-identificando")
+        manual = _proximo_evento_nomeado(linhas, "produto-nao-cadastrado")
         fim = _proximo_evento_nomeado(linhas, "produto-nao-identificado")
 
-    assert inicio["codigo"] == ean
-    assert fim["codigo"] == ean
+    assert inicio["codigo"] == manual["codigo"] == fim["codigo"] == ean
 
 
 def test_sse_fluxo_automatico_de_identificacao(base_url, monkeypatch):
     ean = "7899999999995"
     monkeypatch.setattr(settings, "PRODUTO_LOOKUP_GROQ", True)
     monkeypatch.setattr(scanner, "ler_codigo_rapido_em_memoria", lambda imagem: {ean: "EAN13"})
-    monkeypatch.setattr(scanner, "identificar_produto", lambda codigo: None)
-    monkeypatch.setattr(
-        produto_lookup,
-        "identificar_com_groq",
-        lambda codigo: {"nome": "Produto da IA", "origem": "Groq"},
-    )
+    async def buscar(codigo, *, usar_ia):
+        assert usar_ia
+        return ProdutoSugestao(encontrado=True, status="encontrado", nome="Produto da IA", origem="Groq")
+
+    monkeypatch.setattr(scanner, "buscar_sugestao", buscar)
 
     with requests.get(
         f"{base_url}/events/estoque",
@@ -266,7 +270,7 @@ def test_sse_fluxo_automatico_de_identificacao(base_url, monkeypatch):
         assert resposta.status_code == 200
         assert _esperar(lambda: events.eventos.quantidade_inscritos == 1)
         upload = _upload(base_url)
-        assert upload.json()["acao"] == "erro"
+        assert upload.json()["acao"] == "contado"
         linhas = resposta.iter_lines(decode_unicode=True)
         inicio = _proximo_evento_nomeado(linhas, "produto-identificando")
         atualizacao = _proximo_evento(linhas)
@@ -282,6 +286,17 @@ def test_sse_fluxo_automatico_de_identificacao(base_url, monkeypatch):
 def test_sse_exige_api_key(base_url):
     resposta = requests.get(f"{base_url}/events/estoque", timeout=10)
     assert resposta.status_code == 401
+
+
+def test_sse_aceita_duas_abas_do_dashboard_no_mesmo_ip(base_url, monkeypatch):
+    monkeypatch.setattr(settings, "API_KEY_DASHBOARD", "dashboard-de-teste")
+    url = f"{base_url}/events/estoque"
+    headers = {"X-API-Key": "dashboard-de-teste"}
+    with requests.get(url, headers=headers, stream=True, timeout=5) as primeira:
+        with requests.get(url, headers=headers, stream=True, timeout=5) as segunda:
+            assert primeira.status_code == segunda.status_code == 200
+            assert _esperar(lambda: events.eventos.quantidade_inscritos == 2)
+    assert _esperar(lambda: events.eventos.quantidade_inscritos == 0)
 
 
 def test_sse_apenas_uma_conexao_por_cliente(base_url):

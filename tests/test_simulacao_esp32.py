@@ -21,17 +21,17 @@ def test_multipart_do_firmware_e_aceito(client):
             "SELECT quantidade FROM produtos WHERE codigo = ?", (EAN_MIOJO,)
         ).fetchone()[0]
 
-    resposta = client.post(
-        "/upload",
-        headers={
-            "X-API-Key": CHAVE,
-            "Content-Type": f"multipart/form-data; boundary={BOUNDARY}",
-        },
-        content=montar_multipart(jpeg),
-    )
+    headers = {
+        "X-API-Key": CHAVE,
+        "Content-Type": f"multipart/form-data; boundary={BOUNDARY}",
+    }
+    multiparte = montar_multipart(jpeg, sessao="simular-repeticao")
+    resposta = client.post("/upload", headers=headers, content=multiparte)
+    repeticao = client.post("/upload", headers=headers, content=multiparte)
 
     assert resposta.status_code == 200
     dados = resposta.json()
+    assert repeticao.json() == dados
     assert dados["lido"] is True
     assert dados["codigo"] == EAN_MIOJO
     assert dados["acao"] == "contado"
@@ -63,6 +63,9 @@ def test_multipart_do_firmware_e_aceito(client):
             False,
             "2 medios",
         ),
+        ('{"lido":false,"motivo":"ambiguo"}', False, "4 curtos"),
+        ('{"lido":false,"motivo":"nao_suportado"}', False, "longo"),
+        ('{"lido":true,"acao":"contado","quantidade":2}', False, "erro de rede"),
     ],
 )
 def test_interpretacao_da_resposta(json_resposta, lido, bipes):

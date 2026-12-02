@@ -1,8 +1,8 @@
 """Visualizador local da ESP32-CAM pela USB: stream ao vivo + rajada de fotos.
 
-A câmera é comandada pela serial (COM5), sem depender do Wi-Fi da placa.
+A câmera é comandada por uma porta serial explícita, sem depender do Wi-Fi da placa.
 Um clique no botão verde — ou no botão físico do pino 42 — inicia uma sessão:
-vários frames são capturados, salvos em ``imagens/fotos/<sessao>/`` e
+vários frames são capturados, salvos em ``generated/fotos/<sessao>/`` e
 decodificados localmente. A melhor foto é enviada uma única vez à API.
 
 Uso:
@@ -12,7 +12,12 @@ Exemplo:
     python visualizador.py COM5 8090
 """
 
+from __future__ import annotations
+
+import argparse
 import io
+import os
+import uuid
 import json
 import queue
 import re
@@ -28,13 +33,13 @@ from pathlib import Path
 import serial
 from PIL import Image, ImageOps
 
-from comum import ler_codigo_rapido_em_memoria
 
 RAIZ = Path(__file__).resolve().parent
-PORTA_SERIAL = sys.argv[1] if len(sys.argv) > 1 else "COM5"
-PORTA_HTTP = int(sys.argv[2]) if len(sys.argv) > 2 else 8090
-PASTA_FOTOS = RAIZ / "imagens" / "fotos"
-PASTA_FOTOS.mkdir(parents=True, exist_ok=True)
+PORTA_SERIAL = None
+PORTA_HTTP = 8090
+BAUD_RATE = 921600
+PASTA_FOTOS = RAIZ / "generated" / "fotos"
+MAX_JPEG_BYTES = 5 * 1024 * 1024
 
 QUADROS_POR_SESSAO = 5
 INTERVALO_ENTRE_QUADROS_S = 0.2
@@ -55,9 +60,8 @@ def ler_config():
     return cfg
 
 
-CONFIG = ler_config()
-API_URL = "http://localhost:8000/upload"
-API_KEY = CONFIG.get("API_KEY_ESP32") or CONFIG.get("API_KEY") or ""
+API_URL = "http://127.0.0.1:8000/upload"
+API_KEY = ""
 
 ULTIMA_SESSAO = {"resultado": None}
 
@@ -71,17 +75,56 @@ class LeitorSerial:
     """
 
     def __init__(self, porta: str) -> None:
-        self.ser = serial.Serial(porta, 921600, timeout=1)
+        self.ser = serial.Serial(porta, BAUD_RATE, timeout=1, write_timeout=3)
         self.trava = threading.RLock()
         self.fila_quadros: queue.Queue = queue.Queue(maxsize=2)
         self.fila_eventos: queue.Queue = queue.Queue()
         self.geracao = 0
         self.ultimo_quadro = None
         self.vivo = True
+        self.ack_usb = threading.Event()
+        self.ack_wifi = threading.Event()
+        self.ultimo_ack_usb = 0.0
         time.sleep(2)  # a abertura da porta reseta a ESP32
         self.ser.reset_input_buffer()
         threading.Thread(target=self._ler, daemon=True, name="leitor-serial").start()
-        print(f"[visualizador] serial {porta} pronta")
+        try:
+            self.confirmar_usb(timeout=28)
+        except Exception:
+            self.fechar()
+            raise
+        threading.Thread(target=self._renovar_usb, daemon=True, name="modo-usb").start()
+        print(f"[visualizador] serial {porta} pronta em modo USB")
+
+    def confirmar_usb(self, timeout=4) -> None:
+        """Só aceita capturas ativas depois da confirmação do firmware."""
+        with self.trava:
+            self.ack_usb.clear()
+            self.ser.write(b"MODO_USB\n")
+            self.ser.flush()
+            if not self.ack_usb.wait(timeout):
+                raise TimeoutError("Sem ACK|MODO_USB; use o firmware integrado antes de contar por USB")
+
+    def _renovar_usb(self) -> None:
+        while self.vivo:
+            time.sleep(5)
+            if not self.vivo:
+                return
+            try:
+                self.confirmar_usb()
+            except Exception as exc:
+                print("[visualizador] modo USB sem confirmação:", exc)
+
+    def fechar(self) -> None:
+        with self.trava:
+            try:
+                self.ack_wifi.clear()
+                self.ser.write(b"MODO_WIFI\n")
+                self.ser.flush()
+                self.ack_wifi.wait(1)
+            finally:
+                self.vivo = False
+                self.ser.close()
 
     def escrever(self, dados: bytes) -> None:
         """Envia um comando/bipe para a placa."""
@@ -94,7 +137,10 @@ class LeitorSerial:
 
     def _ler_exatamente(self, tamanho: int) -> bytes:
         dados = bytearray()
+        limite = time.monotonic() + 15
         while len(dados) < tamanho:
+            if time.monotonic() >= limite:
+                raise TimeoutError("tempo total do JPEG excedido")
             parte = self.ser.read(tamanho - len(dados))
             if not parte:
                 raise TimeoutError("timeout recebendo a imagem")
@@ -112,8 +158,20 @@ class LeitorSerial:
             if not linha:
                 continue
 
-            if b"BOTAO" in linha:
-                self.fila_eventos.put("BOTAO")
+            texto = linha.strip()
+            if texto == b"ACK|MODO_USB":
+                self.ultimo_ack_usb = time.monotonic()
+                self.ack_usb.set()
+                continue
+            if texto == b"ACK|MODO_WIFI" or texto.startswith(b"Camera XGA"):
+                self.ack_usb.clear()
+                self.ultimo_ack_usb = 0.0
+                if texto == b"ACK|MODO_WIFI":
+                    self.ack_wifi.set()
+                continue
+            if texto == b"BOTAO" and time.monotonic() - self.ultimo_ack_usb < 20:
+                if self.fila_eventos.empty():
+                    self.fila_eventos.put(time.monotonic())
                 continue
             if b"INICIO_FOTO" not in linha:
                 continue
@@ -122,6 +180,8 @@ class LeitorSerial:
             if not encontrado:
                 continue
             tamanho = int(encontrado.group(1))
+            if not 4 <= tamanho <= MAX_JPEG_BYTES:
+                continue
             try:
                 jpg = self._ler_exatamente(tamanho)
             except Exception as exc:
@@ -133,10 +193,12 @@ class LeitorSerial:
                 print("[visualizador] frame corrompido descartado")
                 continue
 
-            limite = time.time() + 3
-            while time.time() < limite:
-                if b"FIM_FOTO" in self.ser.readline():
+            limite = time.monotonic() + 3
+            while time.monotonic() < limite:
+                if self.ser.readline().strip() == b"FIM_FOTO":
                     break
+            else:
+                continue
 
             self.geracao += 1
             self.ultimo_quadro = jpg
@@ -155,12 +217,13 @@ class LeitorSerial:
             except queue.Empty:
                 break
 
+        self.confirmar_usb()
         alvo = self.geracao + 1
         self.ser.write(b"FOTO\n")
         self.ser.flush()
 
-        limite = time.time() + timeout
-        while time.time() < limite:
+        limite = time.monotonic() + timeout
+        while time.monotonic() < limite:
             try:
                 geracao, jpg = self.fila_quadros.get(timeout=0.2)
             except queue.Empty:
@@ -170,7 +233,8 @@ class LeitorSerial:
         raise TimeoutError("a placa não respondeu ao comando FOTO")
 
 
-leitor = LeitorSerial(PORTA_SERIAL)
+leitor = None
+trava_sessao = threading.Lock()
 
 
 def enviar_para_api(jpg: bytes, sessao: str | None = None) -> dict:
@@ -188,7 +252,7 @@ def enviar_para_api(jpg: bytes, sessao: str | None = None) -> dict:
         corpo += (
             f"\r\n--{limite}\r\n"
             'Content-Disposition: form-data; name="sessao"\r\n\r\n'
-            f"{sessao}\r\n"
+            f"{sessao}"
         ).encode()
     corpo += f"\r\n--{limite}--\r\n".encode()
 
@@ -208,6 +272,7 @@ def enviar_para_api(jpg: bytes, sessao: str | None = None) -> dict:
 def decodificar(jpg: bytes) -> dict:
     """Tenta ler o EAN localmente, antes de gastar uma chamada na API."""
     try:
+        from comum import ler_codigo_rapido_em_memoria
         imagem = Image.open(io.BytesIO(jpg))
         imagem = ImageOps.exif_transpose(imagem).convert("RGB")
         return ler_codigo_rapido_em_memoria(imagem)
@@ -224,13 +289,14 @@ def salvar_foto(jpg: bytes, sessao_id: str, indice: int) -> Path:
     return destino
 
 
-def executar_sessao() -> dict:
+def _executar_sessao() -> dict:
     """Captura a rajada, decodifica localmente e envia uma única foto à API."""
-    sessao_id = datetime.now().strftime("sessao_%Y%m%d_%H%M%S_%f")
+    sessao_id = "sessao_" + uuid.uuid4().hex
     fotos: list[str] = []
     codigo = None
     melhor = None
     confirmacoes = 0
+    observados = set()
 
     with leitor.trava:
         for indice in range(QUADROS_POR_SESSAO):
@@ -244,23 +310,25 @@ def executar_sessao() -> dict:
             print(f"[visualizador] salvo: {destino.name}")
 
             encontrados = decodificar(jpg)
-            if encontrados:
+            observados.update(encontrados)
+            if len(observados) > 1:
+                break
+            if len(encontrados) == 1:
                 atual = next(iter(encontrados))
-                confirmacoes += 1
-                if melhor is None:
-                    melhor, codigo = jpg, atual
-                if confirmacoes >= CONFIRMACOES_PARA_PARAR:
-                    codigo = atual
-                    melhor = jpg
-                    break
+                if codigo == atual:
+                    confirmacoes += 1
+                else:
+                    codigo, confirmacoes = atual, 1
+                melhor = jpg
             if indice < QUADROS_POR_SESSAO - 1:
                 time.sleep(INTERVALO_ENTRE_QUADROS_S)
 
-    if melhor is None or not codigo:
+    if len(observados) > 1 or melhor is None or confirmacoes < CONFIRMACOES_PARA_PARAR:
         leitor.escrever(b"ERRO\n")
         resultado = {
             "ok": False,
-            "erro": "Nenhum código encontrado nas fotos",
+            "erro": ("Mais de um código na rajada; enquadre um só produto" if len(observados) > 1
+                     else "Sem duas confirmações do mesmo código na rajada"),
             "sessao": sessao_id,
             "fotos": fotos,
         }
@@ -275,7 +343,8 @@ def executar_sessao() -> dict:
         if api.get("acao") in ("contado", "cadastrado"):
             leitor.escrever(b"CADASTRADO\n")
         resultado = {
-            "ok": True,
+            "ok": api.get("acao") in ("contado", "cadastrado"),
+            "erro": api.get("erro") or api.get("mensagem"),
             "sessao": sessao_id,
             "fotos": fotos,
             "codigo": codigo,
@@ -286,11 +355,23 @@ def executar_sessao() -> dict:
     return resultado
 
 
+def executar_sessao() -> dict:
+    # Requisições HTTP e botão físico compartilham a mesma sessão em andamento.
+    if not trava_sessao.acquire(blocking=False):
+        return {"ok": False, "erro": "Já há uma captura em andamento"}
+    try:
+        return _executar_sessao()
+    finally:
+        trava_sessao.release()
+
+
 def worker_botao() -> None:
     """Consome eventos BOTAO da placa sem bloquear o leitor serial."""
     ultimo_clique = 0.0
     while True:
-        leitor.fila_eventos.get()
+        recebido = leitor.fila_eventos.get()
+        if time.monotonic() - recebido > 5:
+            continue
         agora = time.monotonic()
         if agora - ultimo_clique < DEBOUNCE_BOTAO_S:
             continue
@@ -302,7 +383,7 @@ def worker_botao() -> None:
             print("[visualizador] falha na sessão do botão:", exc)
 
 
-threading.Thread(target=worker_botao, daemon=True, name="botao").start()
+
 
 
 HTML = """<!doctype html>
@@ -341,8 +422,8 @@ HTML = """<!doctype html>
 </head>
 <body>
   <h1>ESP32-CAM — visão ao vivo</h1>
-  <div class="sub">Vídeo pela USB. Clique no botão verde ou no botão do pino 42: 5 fotos são salvas em
-    <code>despensa/imagens/fotos/</code> e a melhor é enviada à API.</div>
+  <div class="sub">Vídeo pela USB. Clique no botão verde ou no botão do pino 42: até 5 fotos são salvas em
+    <code>generated/fotos/</code> e a melhor é enviada à API.</div>
   <div class="painel">
     <div class="video-wrap">
       <div class="mira"><img id="video" src="/stream" alt="Câmera ao vivo"><div class="alvo"></div></div>
@@ -395,7 +476,7 @@ btn.addEventListener('click', async () => {
   btn.disabled = true;
   status.textContent = 'Capturando rajada...';
   try {
-    const r = await fetch('/snap');
+    const r = await fetch('/snap', {method: 'POST'});
     status.textContent = descrever(await r.json());
     await carregar();
   } catch (e) {
@@ -455,8 +536,6 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(corpo)
         elif caminho == "/stream":
             self._stream()
-        elif caminho == "/snap":
-            self._json(executar_sessao())
         elif caminho == "/files":
             arquivos = [
                 {
@@ -482,6 +561,20 @@ class Handler(BaseHTTPRequestHandler):
             )
         else:
             self.send_error(404)
+
+    def do_POST(self):
+        from urllib.parse import urlsplit
+        origem = self.headers.get("Origin")
+        if origem and origem != f"http://{self.headers.get('Host')}":
+            self.send_error(403)
+            return
+        if self.headers.get("Sec-Fetch-Site") == "cross-site":
+            self.send_error(403)
+            return
+        if urlsplit(self.path).path != "/snap":
+            self.send_error(404)
+            return
+        self._json(executar_sessao())
 
     def _stream(self):
         self.send_response(200)
@@ -522,7 +615,41 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(dados)
 
 
+def main(argv=None):
+    global leitor, PORTA_SERIAL, PORTA_HTTP, PASTA_FOTOS, BAUD_RATE, API_URL, API_KEY
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("porta", nargs="?")
+    parser.add_argument("porta_http_posicional", nargs="?", type=int)
+    parser.add_argument("--porta", dest="porta_opcao")
+    parser.add_argument("--porta-http", type=int)
+    parser.add_argument("--saida", type=Path)
+    args = parser.parse_args(argv)
+    config = ler_config()
+    config.update(os.environ)
+    PORTA_SERIAL = args.porta_opcao or args.porta or config.get("ESP32_SERIAL_PORT")
+    if not PORTA_SERIAL:
+        parser.error("informe --porta ou ESP32_SERIAL_PORT")
+    PORTA_HTTP = args.porta_http or args.porta_http_posicional or int(config.get("PORTA_HTTP", "8090"))
+    BAUD_RATE = int(config.get("ESP32_SERIAL_BAUD", "921600"))
+    PASTA_FOTOS = args.saida or Path(config.get("ESP32_FOTOS_DIR", RAIZ / "generated" / "fotos"))
+    # As imagens do repositório são exemplos de teste, não destino de captura.
+    if PASTA_FOTOS.resolve() == (RAIZ / "imagens").resolve() or (RAIZ / "imagens").resolve() in PASTA_FOTOS.resolve().parents:
+        parser.error("use uma pasta de saída fora de imagens/ (fixtures)")
+    PASTA_FOTOS.mkdir(parents=True, exist_ok=True)
+    API_URL = config.get("API_URL", "http://127.0.0.1:8000/upload")
+    API_KEY = config.get("API_KEY_ESP32") or config.get("API_KEY") or ""
+    servidor = ThreadingHTTPServer(("127.0.0.1", PORTA_HTTP), Handler)
+    try:
+        leitor = LeitorSerial(PORTA_SERIAL)
+        threading.Thread(target=worker_botao, daemon=True, name="botao").start()
+        print(f"Visualizador: http://127.0.0.1:{PORTA_HTTP}/")
+        print(f"Serial: {PORTA_SERIAL} | fotos: {PASTA_FOTOS}")
+        servidor.serve_forever()
+    finally:
+        servidor.server_close()
+        if leitor is not None:
+            leitor.fechar()
+
+
 if __name__ == "__main__":
-    print(f"Visualizador: http://localhost:{PORTA_HTTP}/")
-    print(f"Serial: {PORTA_SERIAL} | fotos: {PASTA_FOTOS}")
-    ThreadingHTTPServer(("0.0.0.0", PORTA_HTTP), Handler).serve_forever()
+    main()

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections import Counter
 from typing import AsyncIterator
 
 from sse_starlette.sse import EventSourceResponse
@@ -18,47 +19,28 @@ TAMANHO_MAX_FILA = 50
 
 
 class BarramentoEventos:
-    """Publica eventos para assinantes SSE e limita a 1 conexão por cliente."""
-
-    def _publicar_evento_nomeado(self, nome: str, dados: dict) -> None:
-        """Publica um evento SSE com nome a partir de código síncrono."""
-        if not self._inscritos:
-            return
-        loop = self._loop
-        if loop is None or not loop.is_running():
-            return
-
-        evento = {
-            "event": nome,
-            "data": json.dumps(dados, ensure_ascii=False),
-        }
-
-        def agendar() -> None:
-            asyncio.create_task(self._publicar_bruto(evento))
-
-        try:
-            loop.call_soon_threadsafe(agendar)
-        except RuntimeError:
-            pass
+    """Publica eventos para assinantes SSE e controla as conexões por cliente."""
 
     def __init__(self) -> None:
         self._inscritos: set[asyncio.Queue[dict]] = set()
-        self._conexoes: set[str] = set()
+        self._conexoes: Counter[str] = Counter()
         self._loop: asyncio.AbstractEventLoop | None = None
 
     @property
     def quantidade_inscritos(self) -> int:
         return len(self._inscritos)
 
-    def pode_conectar(self, cliente: str) -> bool:
-        """Retorna False se esse cliente já tiver uma conexão SSE aberta."""
-        return cliente not in self._conexoes
+    def pode_conectar(self, cliente: str, limite: int = 1) -> bool:
+        return self._conexoes[cliente] < limite
 
     def registrar_conexao(self, cliente: str) -> None:
-        self._conexoes.add(cliente)
+        self._conexoes[cliente] += 1
 
     def remover_conexao(self, cliente: str) -> None:
-        self._conexoes.discard(cliente)
+        if self._conexoes[cliente] <= 1:
+            self._conexoes.pop(cliente, None)
+        else:
+            self._conexoes[cliente] -= 1
 
     def inscrever(self) -> asyncio.Queue[dict]:
         """Cria a fila da conexão atual. Deve ser chamado dentro do event loop."""
@@ -112,22 +94,42 @@ class BarramentoEventos:
 
     def notificar_produto_nao_cadastrado(self, codigo: str) -> None:
         """Publica evento SSE 'produto-nao-cadastrado' a partir de código síncrono."""
-        self._publicar_evento_nomeado("produto-nao-cadastrado", {"codigo": codigo})
+        self._notificar_bruto("produto-nao-cadastrado", {"codigo": codigo})
 
     def notificar_produto_identificando(self, codigo: str) -> None:
-        """Avisa que a IA começou a identificar o EAN em background."""
-        self._publicar_evento_nomeado("produto-identificando", {"codigo": codigo})
-
-    def notificar_produto_nao_identificado(self, codigo: str) -> None:
-        """Avisa que a IA terminou sem encontrar o produto."""
-        self._publicar_evento_nomeado("produto-nao-identificado", {"codigo": codigo})
+        self._notificar_bruto("produto-identificando", {"codigo": codigo})
 
     def notificar_produto_identificado(self, codigo: str, info: dict) -> None:
-        """Avisa que a identificação em background concluiu o cadastro."""
-        self._publicar_evento_nomeado(
+        self._notificar_bruto(
             "produto-identificado",
-            {"codigo": codigo, "origem": info.get("origem"), "nome": info.get("nome")},
+            {"codigo": codigo, "nome": info.get("nome"), "origem": info.get("origem")},
         )
+
+    def notificar_produto_nao_identificado(self, codigo: str) -> None:
+        self._notificar_bruto("produto-nao-identificado", {"codigo": codigo})
+
+    def notificar_leitura(self, leitura: dict) -> None:
+        self._notificar_bruto(
+            "leitura-registrada",
+            {campo: leitura[campo] for campo in ("acao", "codigo", "produto_nome", "quantidade_apos", "mensagem")},
+        )
+
+    def _notificar_bruto(self, nome: str, dados: dict) -> None:
+        if not self._inscritos:
+            return
+        loop = self._loop
+        if loop is None or not loop.is_running():
+            return
+
+        evento = {"event": nome, "data": json.dumps(dados, ensure_ascii=False)}
+
+        def agendar() -> None:
+            asyncio.create_task(self._publicar_bruto(evento))
+
+        try:
+            loop.call_soon_threadsafe(agendar)
+        except RuntimeError:
+            pass
 
     async def _publicar_bruto(self, evento: dict) -> None:
         """Publica evento já formatado para SSE (com campos 'event' e 'data')."""
@@ -149,9 +151,10 @@ eventos = BarramentoEventos()
 
 
 async def gerador_estoque(cliente: str) -> AsyncIterator[dict]:
-    """Emite eventos SSE: ``estoque-update`` e ``produto-nao-cadastrado``."""
+    """Emite eventos SSE de estoque, leitura e identificação."""
     fila = eventos.inscrever()
     try:
+        yield {"comment": "conectado"}
         while True:
             try:
                 evento = await asyncio.wait_for(fila.get(), timeout=PING_SEGUNDOS)
