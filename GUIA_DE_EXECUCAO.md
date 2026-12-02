@@ -4,6 +4,7 @@
 |---|---|---|
 | API e SQLite | [despensa](https://github.com/Neon-Creation/despensa) | `http://localhost:8000` |
 | Dashboard web | [dashboard-despesa](https://github.com/Neon-Creation/dashboard-despesa) | `http://127.0.0.1:8080` com o comando abaixo |
+| Captura em rajada por USB | `visualizador.py` em `despensa` | `http://127.0.0.1:8090` por padrão |
 | Prévia USB opcional | `visualizador_camera.py` em `despensa` | `http://127.0.0.1:5001` |
 
 Use versões dos dois repositórios que implementem `/leituras` e o fluxo de cadastro automático. Para o passo a passo sem hardware, rode apenas a API e o painel, e envie uma foto pelo simulador.
@@ -35,6 +36,13 @@ Abra <http://127.0.0.1:8080>. A página Status mostra a conectividade. Estoque e
 ## 3. Envie uma captura
 
 **Com a placa.** Configure a URL de `/upload` e a chave ESP32 em `firmware/secrets.h`. Para testar uma API do computador na mesma rede, use o IP local do computador na URL. Grave o firmware, conecte a placa ao Wi-Fi pelo portal quando necessário e pressione o botão físico enquadrando um único código de barras. O visualizador USB é opcional. Veja os comandos na [configuração da câmera](README.md#câmera-e-ferramentas-locais).
+
+**Em rajada por USB.** Com a placa conectada e apenas um programa usando a
+porta serial, execute `python3 visualizador.py --porta /dev/ttyACM0` no
+diretório `despensa`. Abra <http://127.0.0.1:8090> e use o botão físico ou
+o botão da página. O computador envia a foto selecionada à API. Feche o
+visualizador de rajada para voltar ao botão por Wi-Fi. Veja a
+[configuração do modo USB](README.md#captura-em-rajada-pelo-usb).
 
 **Com uma foto de exemplo.** No diretório `despensa`, com Python e as dependências instalados, aponte o simulador para a API ativa para acompanhar a leitura no painel.
 

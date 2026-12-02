@@ -27,6 +27,7 @@ from api.config import settings
 from api.schemas import (
     EanCodigo,
     EstoqueResponse,
+    ExclusaoResponse,
     LeituraResponse,
     ProdutoResponse,
     ProdutoSugestao,
@@ -34,7 +35,12 @@ from api.schemas import (
     UploadResponse,
 )
 from api.services.database import health_check_db, listar_leituras
-from api.services.estoque import get_estoque, get_produto, salvar_produto
+from api.services.estoque import (
+    get_estoque,
+    get_produto,
+    remover_produto,
+    salvar_produto,
+)
 from api.services.events import eventos, resposta_estoque
 from api.services.produto_lookup import buscar_sugestao
 from api.services.scanner import processar_upload
@@ -206,6 +212,22 @@ async def cadastrar_produto(
     request.state.client_info = client
     logger.info("put_produto codigo=%s client_type=%s", codigo, client.client_type)
     return salvar_produto(codigo, dados)
+
+
+@app.delete("/produto/{codigo}", response_model=ExclusaoResponse)
+@limiter.limit("30/minute")
+async def excluir_produto(
+    request: Request,
+    codigo: EanCodigo,
+    client: ClientInfo = Depends(verify_api_key),
+):
+    """Exclui o produto do estoque com a chave específica do dashboard."""
+    if client.client_type != "dashboard":
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Este endpoint é exclusivo do dashboard")
+    request.state.client_info = client
+    if not await run_in_threadpool(remover_produto, codigo):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Produto não encontrado")
+    return ExclusaoResponse(codigo=codigo)
 
 
 @app.get("/events/estoque")

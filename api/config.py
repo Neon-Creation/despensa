@@ -3,7 +3,7 @@
 from pathlib import Path
 from typing import Optional
 
-from pydantic import SecretStr
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # __file__ = <raiz>/api/config.py -> parent.parent = <raiz>
@@ -45,6 +45,10 @@ class Settings(BaseSettings):
     GROQ_API_KEY: Optional[SecretStr] = None
     GROQ_MODEL: str = "openai/gpt-oss-120b"
     GROQ_API_URL: str = "https://api.groq.com/openai/v1/chat/completions"
+
+    PRODUTO_LOOKUP_ATIVO: bool = True
+    PRODUTO_LOOKUP_GROQ: bool = True
+    PRODUTO_LOOKUP_TIMEOUT_S: float = Field(default=12.0, gt=0)
 
     model_config = SettingsConfigDict(
         env_file=str(CAMINHO_ENV),

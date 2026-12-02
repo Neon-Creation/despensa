@@ -37,6 +37,12 @@ class UploadResponse(BaseModel):
     quantidade: Optional[int] = None
     mensagem: Optional[str] = None
     motivo: Optional[MotivoLeitura] = None
+    origem: Optional[str] = None
+
+
+class ExclusaoResponse(BaseModel):
+    codigo: EanCodigo
+    excluido: bool = True
 
 
 class ProdutoUpsert(BaseModel):

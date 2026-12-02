@@ -236,3 +236,10 @@ def buscar_produto_por_codigo(codigo: str) -> dict | None:
             f"SELECT {CAMPOS_PRODUTO} FROM produtos WHERE codigo = ?", (codigo,)
         ).fetchone()
         return dict(linha) if linha else None
+
+
+def excluir_produto_por_codigo(codigo: str) -> bool:
+    """Remove o registro de estoque e preserva as leituras associadas."""
+    with get_db() as conn, conn:
+        resultado = conn.execute("DELETE FROM produtos WHERE codigo = ?", (codigo,))
+        return resultado.rowcount > 0

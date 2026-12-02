@@ -4,10 +4,12 @@ A ESP32-CAM registra produtos por código de barras. A API FastAPI mantém o est
 
 ## Fluxo de leitura
 
-1. Pressione o botão físico uma vez com um produto no enquadramento. A placa tira uma foto JPEG e envia `file` e `sessao` por Wi-Fi em `POST /upload`. Em falha de transporte ou resposta 5xx, ela pode reenviar a mesma imagem uma vez com a mesma sessão.
+1. No modo Wi-Fi, pressione o botão físico uma vez com um produto no enquadramento. A placa tira uma foto JPEG e envia `file` e `sessao` por Wi-Fi em `POST /upload`. Em falha de transporte ou resposta 5xx, ela pode reenviar a mesma imagem uma vez com a mesma sessão.
 2. A API lê o código de barras em memória. Se o produto estiver cadastrado, soma uma unidade. Quando detecta mais de um GTIN válido, registra uma leitura ambígua e aguarda uma nova captura com apenas um produto.
 3. Para um GTIN válido e novo, a API tenta os catálogos e depois o Groq, quando configurado. Se houver uma identificação, cadastra o produto com quantidade 1 e registra a origem na mesma transação.
 4. Se a busca terminar sem identificação, a API registra o resultado e envia `produto-nao-cadastrado`. O painel abre o formulário para preencher e confirmar o cadastro manualmente.
+
+A [captura em rajada por USB](#captura-em-rajada-pelo-usb) é outro modo de usar o mesmo botão. Nos dois modos, a mesma API recebe a foto, identifica o GTIN e atualiza o painel.
 
 ## API local
 
@@ -58,6 +60,7 @@ Envie a chave no cabeçalho `X-API-Key` nas rotas autenticadas.
 | `GET` | `/estoque` | ESP32 ou dashboard | Lista os produtos. `total` conta os códigos cadastrados |
 | `GET` | `/produto/{codigo}` | ESP32 ou dashboard | Consulta um produto, com foto e origem quando disponíveis |
 | `PUT` | `/produto/{codigo}` | ESP32 ou dashboard | Cadastra ou atualiza um produto |
+| `DELETE` | `/produto/{codigo}` | Dashboard | Exclui o cadastro e preserva as leituras anteriores |
 | `GET` | `/produto/{codigo}/sugestao` | Dashboard | Consulta os catálogos e retorna a sugestão e as fontes |
 | `GET` | `/produto/{codigo}/identificar-ia` | Dashboard | Consulta os catálogos e usa o Groq como alternativa, se habilitado |
 | `GET` | `/leituras?limit=25&offset=0` | Dashboard | Lista as tentativas, da mais recente para a mais antiga |
@@ -73,7 +76,7 @@ As rotas `/produto/{codigo}` aceitam de 8 a 14 dígitos ASCII e devolvem `400` q
 
 A consulta combina Open Food Facts e UPCitemdb. Para incluir o Cosmos, informe `COSMOS_API_TOKEN` e `COSMOS_USER_AGENT`, disponíveis no portal do provedor. Os catálogos só geram uma sugestão quando o GTIN retornado corresponde ao código solicitado.
 
-Configure `GROQ_API_KEY` para habilitar a etapa opcional de IA. O Groq usa apenas os trechos de resultados públicos que mencionam o código. `GROQ_MODEL` e `GROQ_API_URL` permitem configurar o modelo e o endpoint. Com o tempo de consulta limitado, códigos não identificados seguem para o formulário manual, inclusive quando a fonte está indisponível.
+Configure `GROQ_API_KEY` para habilitar a etapa opcional de IA. `PRODUTO_LOOKUP_ATIVO` controla as consultas externas, `PRODUTO_LOOKUP_GROQ` controla a etapa da IA e `PRODUTO_LOOKUP_TIMEOUT_S` define o orçamento de tempo do reconhecimento automático. O Groq usa apenas os trechos de resultados públicos que mencionam o código. `GROQ_MODEL` e `GROQ_API_URL` permitem configurar o modelo e o endpoint. Com o tempo de consulta limitado, códigos não identificados seguem para o formulário manual, inclusive quando a fonte está indisponível.
 
 As duas rotas `GET` retornam `encontrado`, `status` e o estado de cada fonte. Uma resposta encontrada inclui nome e origem, com marca, conteúdo e foto quando disponíveis. Para aplicar uma sugestão aberta pelo formulário, confirme o cadastro no painel.
 
@@ -81,7 +84,10 @@ As duas rotas `GET` retornam `encontrado`, `status` e o estado de cada fonte. Um
 
 | Evento SSE | O que sinaliza |
 |---|---|
-| `estoque-update` | Produto incrementado, cadastrado automaticamente ou atualizado via `PUT` |
+| `estoque-update` | Produto incrementado, cadastrado automaticamente, atualizado ou removido |
+| `produto-identificando` | Busca automática iniciada para o código |
+| `produto-identificado` | Produto identificado e cadastrado automaticamente |
+| `produto-nao-identificado` | Busca automática encerrada sem resultado |
 | `produto-nao-cadastrado` | Busca automática encerrada sem identificação para o código |
 | `leitura-registrada` | Nova tentativa no histórico, incluindo falhas de leitura |
 
@@ -101,7 +107,7 @@ Compile `firmware/esp32_cam.ino` com ArduinoJson 7 e WiFiManager. Conecte o bot�
 
 ### Prévia pelo USB
 
-O visualizador envia `FOTO` pela serial e mostra as imagens no navegador. As imagens ficam em memória e a prévia não envia uploads. O botão físico continua responsável pelo registro via Wi-Fi.
+A prévia `visualizador_camera.py` envia `FOTO` pela serial e mostra as imagens no navegador. As imagens ficam em memória e a prévia não envia uploads. O botão físico continua responsável pelo registro via Wi-Fi.
 
 ```bash
 python3 -m serial.tools.list_ports
@@ -109,6 +115,31 @@ python3 visualizador_camera.py --porta /dev/ttyACM0
 ```
 
 Abra <http://127.0.0.1:5001>. Use a porta informada pelo sistema, como `COM3` no Windows ou uma porta `/dev/cu.usbmodem*` no macOS. `--porta-http` altera a porta local, e `--baud` deve corresponder ao firmware. A prévia também pode ser consultada em `/frame` (último JPEG) e `/status` (estado da captura).
+
+### Captura em rajada pelo USB
+
+Use `visualizador.py` para alternar o botão físico para a captura por USB. O
+visualizador solicita até cinco fotos, procura duas leituras iguais e envia
+apenas a foto selecionada à API com um identificador de sessão. O botão da
+página também inicia a captura. Enquanto esse programa está conectado, o
+botão físico dispara a rajada via USB. Fechar o programa devolve o botão ao
+modo Wi-Fi. Se o programa perder a conexão abruptamente, a placa volta ao
+Wi-Fi após 30 segundos. Apenas o comando `MODO_USB` renova esse prazo.
+A prévia `FOTO` não ativa nem mantém o modo USB.
+
+```bash
+python3 visualizador.py --porta /dev/ttyACM0
+```
+
+Abra <http://127.0.0.1:8090>. O visualizador usa `API_KEY_ESP32` e a URL de
+upload da variável `API_URL`, com padrão `http://127.0.0.1:8000/upload`.
+As imagens das rajadas ficam por padrão em `generated/fotos/`. Feche a
+prévia USB e o monitor serial antes de abrir o visualizador de rajada.
+
+Para salvar três fotos de teste sem alterar o modo do botão nem enviar à API,
+rode `python3 capturar_fotos.py 3 --porta /dev/ttyACM0`. A pasta padrão é
+`generated/fotos-teste/`. Os dois scripts aceitam `ESP32_SERIAL_PORT` e
+`ESP32_SERIAL_BAUD`.
 
 ### Simulação sem hardware
 

@@ -10,7 +10,12 @@ import re
 from PIL import Image, ImageOps, UnidentifiedImageError
 from starlette.concurrency import run_in_threadpool
 
-from api.services.database import obter_leitura_sessao, registrar_leitura, tem_cadastro_para_leitura
+from api.config import settings
+from api.services.database import (
+    obter_leitura_sessao,
+    registrar_leitura,
+    tem_cadastro_para_leitura,
+)
 from api.services.events import eventos
 from api.services.gtin import gtin_normalizado
 from api.services.produto_lookup import buscar_sugestao
@@ -64,7 +69,7 @@ def _ler_codigo(conteudo_bytes: bytes) -> tuple[str | None, str | None, str | No
 async def _identificar_automaticamente(codigo: str):
     # O orçamento inclui a retentativa e cabe no tempo de resposta da ESP32.
     relogio = asyncio.get_running_loop()
-    limite = relogio.time() + TEMPO_BUSCA_AUTOMATICA
+    limite = relogio.time() + min(settings.PRODUTO_LOOKUP_TIMEOUT_S, TEMPO_BUSCA_AUTOMATICA)
     try:
         for tentativa in range(2):
             sugestao = await asyncio.wait_for(
@@ -102,6 +107,8 @@ def _resposta(leitura: dict, sessao: str | None) -> dict:
         "quantidade": 0 if motivo == "nao_cadastrado" else leitura["quantidade_apos"],
         "mensagem": leitura["mensagem"],
     }
+    if leitura["origem"] is not None:
+        resposta["origem"] = leitura["origem"]
     if motivo not in RESULTADOS_COM_ESTOQUE and (
         sessao or motivo not in ("sem_codigo", "imagem_invalida")
     ):
@@ -118,7 +125,10 @@ async def processar_upload(conteudo_bytes: bytes, sessao: str | None = None) -> 
 
     codigo, motivo, mensagem = await run_in_threadpool(_ler_codigo, conteudo_bytes)
     sugestao = None
-    if codigo and not await run_in_threadpool(tem_cadastro_para_leitura, codigo):
+    codigo_em_busca = None
+    if codigo and settings.PRODUTO_LOOKUP_ATIVO and not await run_in_threadpool(tem_cadastro_para_leitura, codigo):
+        codigo_em_busca = codigo
+        eventos.notificar_produto_identificando(codigo)
         sugestao, mensagem = await _identificar_automaticamente(codigo)
     leitura, nova = await run_in_threadpool(
         registrar_leitura, sessao=sessao, codigo=codigo, motivo=motivo,
@@ -133,7 +143,12 @@ async def processar_upload(conteudo_bytes: bytes, sessao: str | None = None) -> 
                 quantidade=leitura["quantidade_apos"],
                 acao="cadastrado" if motivo == "cadastrado_automaticamente" else "incrementado",
             )
+            if codigo_em_busca:
+                eventos.notificar_produto_identificado(
+                    codigo_em_busca, {"nome": leitura["produto_nome"], "origem": leitura["origem"]}
+                )
         elif motivo == "nao_cadastrado":
             eventos.notificar_produto_nao_cadastrado(codigo)
+            eventos.notificar_produto_nao_identificado(codigo)
         eventos.notificar_leitura(leitura)
     return _resposta(leitura, sessao)

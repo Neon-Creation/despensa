@@ -277,6 +277,9 @@ async def _buscar_evidencias(cliente: httpx.AsyncClient, codigo: str) -> list[di
 async def _sugerir_com_ia(
     cliente: httpx.AsyncClient, codigo: str, fontes: list[FonteSugestao]
 ) -> ProdutoSugestao:
+    if not settings.PRODUTO_LOOKUP_GROQ:
+        fonte = _fonte("Groq", "indisponivel", "Busca com Groq desabilitada na configuração da API")
+        return ProdutoSugestao(status=fonte.status, fontes=[*fontes, fonte])
     if not settings.GROQ_API_KEY:
         fonte = _fonte("Groq", "indisponivel", "Chave do Groq não configurada")
         return ProdutoSugestao(status=fonte.status, fontes=[*fontes, fonte])

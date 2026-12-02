@@ -96,6 +96,18 @@ class BarramentoEventos:
         """Publica evento SSE 'produto-nao-cadastrado' a partir de código síncrono."""
         self._notificar_bruto("produto-nao-cadastrado", {"codigo": codigo})
 
+    def notificar_produto_identificando(self, codigo: str) -> None:
+        self._notificar_bruto("produto-identificando", {"codigo": codigo})
+
+    def notificar_produto_identificado(self, codigo: str, info: dict) -> None:
+        self._notificar_bruto(
+            "produto-identificado",
+            {"codigo": codigo, "nome": info.get("nome"), "origem": info.get("origem")},
+        )
+
+    def notificar_produto_nao_identificado(self, codigo: str) -> None:
+        self._notificar_bruto("produto-nao-identificado", {"codigo": codigo})
+
     def notificar_leitura(self, leitura: dict) -> None:
         self._notificar_bruto(
             "leitura-registrada",
@@ -139,7 +151,7 @@ eventos = BarramentoEventos()
 
 
 async def gerador_estoque(cliente: str) -> AsyncIterator[dict]:
-    """Emite eventos SSE: ``estoque-update`` e ``produto-nao-cadastrado``."""
+    """Emite eventos SSE de estoque, leitura e identificação."""
     fila = eventos.inscrever()
     try:
         yield {"comment": "conectado"}

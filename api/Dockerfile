@@ -17,6 +17,9 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY api/ ./api/
 COPY comum.py config.py leitor_groq.py zbar_compat.py ./
 
+# Normaliza o script para builds feitos a partir de checkouts no Windows.
+RUN sed -i 's/\r$//' /app/api/docker-entrypoint.sh && chmod +x /app/api/docker-entrypoint.sh
+
 # Variável para volume persistente
 ENV DATABASE_PATH=/data/despensa.db
 

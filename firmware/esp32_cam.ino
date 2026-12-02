@@ -41,6 +41,13 @@ WiFiManager portalWiFi;
 bool wifiEsteveConectado = false;
 unsigned long ultimoWiFiConectado = 0;
 
+// USB só assume o botão com confirmação explícita e uma concessão renovável.
+const unsigned long USB_LEASE_MS = 30000;
+const unsigned long DEBOUNCE_MS = 1500;
+bool modoUSB = false;
+unsigned long ultimoContatoUSB = 0;
+unsigned long ultimoClique = 0;
+bool houveClique = false;
 bool travaLeitura = false; // Variável global para travar a câmera
 void configurarCamera() {
   camera_config_t config = {};
@@ -99,6 +106,8 @@ void bipErroRede(){ bip(800); }
 
 // --- WIFI ---
 void informarWiFiConectado() {
+  // Reduz o pico de corrente do rádio; pode reduzir o alcance da conexão.
+  WiFi.setTxPower(WIFI_POWER_11dBm);
   Serial.print("WiFi conectado: ");
   Serial.println(WiFi.localIP());
 }
@@ -314,6 +323,7 @@ void tirarFoto(bool somenteSerial) {
 
   esp_camera_fb_return(fb);
   digitalWrite(ledPin, LOW);
+  Serial.println("FOTO_SERIAL_OK");
 }
 
 void setup() {
@@ -337,13 +347,25 @@ void setup() {
   conectarWiFi();
 }
 
+void selecionarModoUSB(bool ativo) {
+  const bool mudou = modoUSB != ativo;
+  modoUSB = ativo;
+  ultimoContatoUSB = millis();
+  // Trocar de modo com o botão pressionado não cria outro clique.
+  if (mudou && digitalRead(btnEntradaPin) == LOW) travaLeitura = true;
+  Serial.println(ativo ? "ACK|MODO_USB" : "ACK|MODO_WIFI");
+}
+
 void loop() {
+  if (modoUSB && millis() - ultimoContatoUSB >= USB_LEASE_MS) {
+    selecionarModoUSB(false);
+  }
   if (portalWiFi.process()) informarWiFiConectado();
 
   if (WiFi.status() == WL_CONNECTED) {
     wifiEsteveConectado = true;
     ultimoWiFiConectado = millis();
-  } else if (wifiEsteveConectado && millis() - ultimoWiFiConectado >= WIFI_RECONEXAO_MS) {
+  } else if (!modoUSB && wifiEsteveConectado && millis() - ultimoWiFiConectado >= WIFI_RECONEXAO_MS) {
     wifiEsteveConectado = false;
     conectarWiFi();
   }
@@ -351,32 +373,51 @@ void loop() {
   if (Serial.available() > 0) {
     String comando = Serial.readStringUntil('\n');
     comando.trim();
-    
-    if (comando == "FOTO") {
+
+    if (comando == "MODO_USB") {
+      selecionarModoUSB(true);
+    }
+    else if (comando == "MODO_WIFI") {
+      selecionarModoUSB(false);
+    }
+    else if (comando == "FOTO") {
       tirarFoto(true);
     }
     else if (comando == "LIDO") {
       travaLeitura = true;
       // Bipe curto e agudo avisando que a câmera capturou o código
       digitalWrite(buzzerPin, HIGH);
-      delay(50); 
+      delay(50);
       digitalWrite(buzzerPin, LOW);
+    }
+    else if (comando == "ERRO") {
+      bipMedio();
+      delay(150);
+      bipMedio();
     }
     else if (comando == "CADASTRADO") {
       // Bipe longo avisando que o produto foi salvo no banco de dados
       digitalWrite(buzzerPin, HIGH);
-      delay(400); 
+      delay(400);
       digitalWrite(buzzerPin, LOW);
     }
   }
 
   if (digitalRead(btnEntradaPin) == HIGH) {
-    travaLeitura = false; 
-  } 
+    travaLeitura = false;
+  }
   else if (digitalRead(btnEntradaPin) == LOW && !travaLeitura) {
     travaLeitura = true;
-    if (WiFi.status() != WL_CONNECTED) conectarWiFi();
-    tirarFoto(false);
+    if (!houveClique || millis() - ultimoClique >= DEBOUNCE_MS) {
+      houveClique = true;
+      ultimoClique = millis();
+      if (modoUSB) {
+        Serial.println("BOTAO");
+      } else {
+        if (WiFi.status() != WL_CONNECTED) conectarWiFi();
+        tirarFoto(false);
+      }
+    }
     delay(200);
   }
 }

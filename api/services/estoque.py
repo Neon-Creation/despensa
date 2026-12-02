@@ -6,6 +6,7 @@ from typing import Optional
 from api.schemas import EAN_PATTERN, EstoqueResponse, ProdutoResponse, ProdutoUpsert
 from api.services.database import (
     buscar_produto_por_codigo,
+    excluir_produto_por_codigo,
     listar_todos_produtos,
 )
 from api.services.database import upsert_produto as upsert_produto_db
@@ -55,3 +56,10 @@ def salvar_produto(codigo: str, dados: ProdutoUpsert) -> ProdutoResponse:
         acao="atualizado",
     )
     return salvo
+
+
+def remover_produto(codigo: str) -> bool:
+    if not excluir_produto_por_codigo(codigo):
+        return False
+    eventos.notificar(codigo=codigo, quantidade=0, acao="excluido")
+    return True
