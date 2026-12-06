@@ -1,6 +1,8 @@
 """Aplicação FastAPI: upload de fotos da ESP32 e healthcheck."""
 
 import logging
+import os
+from contextlib import asynccontextmanager
 from typing import Optional
 
 from fastapi import (
@@ -22,7 +24,13 @@ from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from starlette.concurrency import run_in_threadpool
 
-from api.auth import ClientInfo, verify_api_key, verify_sse_token
+from api.auth import (
+    ClientInfo,
+    verify_api_key,
+    verify_registered_esp32,
+    verify_sse_token,
+    verify_upload,
+)
 from api.config import settings
 from api.schemas import (
     EanCodigo,
@@ -34,7 +42,7 @@ from api.schemas import (
     ProdutoUpsert,
     UploadResponse,
 )
-from api.services.database import health_check_db, listar_leituras
+from api.services.database import health_check_db, inicializar_banco, listar_leituras
 from api.services.estoque import (
     get_estoque,
     get_produto,
@@ -62,7 +70,15 @@ def _rate_limit_key(request: Request) -> str:
     return ip
 
 
-app = FastAPI(title="Despensa API", version="1.0.0")
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    if os.getenv("RENDER") == "true" and not settings.DATABASE_URL:
+        raise RuntimeError("Configure DATABASE_URL para usar armazenamento persistente no Render.")
+    await run_in_threadpool(inicializar_banco)
+    yield
+
+
+app = FastAPI(title="Despensa API", version="1.0.0", lifespan=lifespan)
 
 # CORS aberto para depuração local (restringir em produção).
 app.add_middleware(
@@ -95,19 +111,12 @@ async def upload_foto(
     request: Request,
     file: UploadFile = File(...),
     sessao: Optional[str] = Form(default=None, min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$"),
-    client: ClientInfo = Depends(verify_api_key),
+    client: ClientInfo = Depends(verify_upload),
 ):
     """Recebe uma imagem JPEG, lê o EAN e atualiza a quantidade no banco.
 
-    Aceita apenas requisições da ESP32 (``client_type="esp32"``).
+    Aceita a ESP32 via Wi-Fi e o visualizador USB com credenciais distintas.
     """
-    if client.client_type != "esp32":
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Este endpoint é exclusivo da ESP32",
-        )
-
-    request.state.client_info = client
     logger.info("upload client_type=%s", client.client_type)
 
     if not file.content_type or not file.content_type.startswith("image/"):
@@ -127,10 +136,15 @@ async def upload_foto(
     return await processar_upload(conteudo, sessao)
 
 
+@app.get("/live", include_in_schema=False)
+async def live():
+    return {"status": "ok"}
+
+
 @app.get("/health")
 async def health():
     """Reporta disponibilidade da API e do banco de dados."""
-    db_ok = health_check_db()
+    db_ok = await run_in_threadpool(health_check_db)
     return {
         "status": "ok" if db_ok else "degraded",
         "database": "connected" if db_ok else "disconnected",
@@ -146,7 +160,7 @@ async def listar_estoque(
     """Lista todos os produtos do estoque ordenados por nome."""
     request.state.client_info = client
     logger.info("estoque client_type=%s", client.client_type)
-    return get_estoque()
+    return await run_in_threadpool(get_estoque)
 
 
 @app.get("/produto/{codigo}", response_model=ProdutoResponse)
@@ -159,7 +173,7 @@ async def obter_produto(
     """Retorna detalhes de um produto específico pelo código EAN."""
     request.state.client_info = client
     logger.info("get_produto codigo=%s client_type=%s", codigo, client.client_type)
-    produto = get_produto(codigo)
+    produto = await run_in_threadpool(get_produto, codigo)
     if not produto:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Produto não encontrado")
     return produto
@@ -196,22 +210,36 @@ async def obter_leituras(
     return await run_in_threadpool(listar_leituras, limit, offset)
 
 
-@app.put("/produto/{codigo}", response_model=ProdutoResponse)
+async def verify_dashboard_writer(
+    request: Request, client: ClientInfo = Depends(verify_api_key)
+) -> ClientInfo:
+    if client.client_type != "dashboard":
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Este endpoint é exclusivo do dashboard")
+    request.state.client_info = client
+    return client
+
+
+@app.put(
+    "/produto/{codigo}",
+    response_model=ProdutoResponse,
+    dependencies=[Depends(verify_registered_esp32)],
+)
+@app.post(
+    "/produto/{codigo}",
+    response_model=ProdutoResponse,
+    dependencies=[Depends(verify_dashboard_writer)],
+)
 @limiter.limit("30/minute")
 async def cadastrar_produto(
     request: Request,
     codigo: EanCodigo,
     dados: ProdutoUpsert,
-    client: ClientInfo = Depends(verify_api_key),
 ):
-    """Cadastra um EAN novo ou atualiza os dados de um produto já existente.
-
-    É o passo seguinte quando ``/upload`` responde ``acao: "erro"``: depois do
-    cadastro, um novo upload do mesmo EAN incrementa a quantidade normalmente.
-    """
-    request.state.client_info = client
-    logger.info("put_produto codigo=%s client_type=%s", codigo, client.client_type)
-    return salvar_produto(codigo, dados)
+    """Cadastra ou atualiza produto via PUT da placa ou POST do dashboard."""
+    logger.info(
+        "salvar_produto codigo=%s client_type=%s", codigo, request.state.client_info.client_type
+    )
+    return await run_in_threadpool(salvar_produto, codigo, dados)
 
 
 @app.delete("/produto/{codigo}", response_model=ExclusaoResponse)
@@ -219,12 +247,9 @@ async def cadastrar_produto(
 async def excluir_produto(
     request: Request,
     codigo: EanCodigo,
-    client: ClientInfo = Depends(verify_api_key),
+    client: ClientInfo = Depends(verify_dashboard_writer),
 ):
     """Exclui o produto do estoque com a chave específica do dashboard."""
-    if client.client_type != "dashboard":
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "Este endpoint é exclusivo do dashboard")
-    request.state.client_info = client
     if not await run_in_threadpool(remover_produto, codigo):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Produto não encontrado")
     return ExclusaoResponse(codigo=codigo)

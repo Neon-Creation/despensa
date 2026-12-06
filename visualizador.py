@@ -48,7 +48,7 @@ DEBOUNCE_BOTAO_S = 1.5
 
 
 def ler_config():
-    """Lê a chave da ESP32 do .env sem expor valores em logs."""
+    """Lê as variáveis locais sem expor segredos em logs."""
     cfg = {}
     arquivo = RAIZ / ".env"
     if arquivo.is_file():
@@ -240,7 +240,7 @@ trava_sessao = threading.Lock()
 def enviar_para_api(jpg: bytes, sessao: str | None = None) -> dict:
     """Envia a foto para a FastAPI e devolve o JSON de resposta."""
     if not API_KEY:
-        return {"erro": "API_KEY_ESP32 não configurada no .env"}
+        return {"erro": "Configure API_KEY_VISUALIZADOR no .env ou no ambiente"}
     limite = "----DespensaViewerBoundary"
     cabecalho = (
         f"--{limite}\r\n"
@@ -259,12 +259,10 @@ def enviar_para_api(jpg: bytes, sessao: str | None = None) -> dict:
     pedido = urllib.request.Request(
         API_URL,
         data=corpo,
-        headers={
-            "X-API-Key": API_KEY,
-            "Content-Type": f"multipart/form-data; boundary={limite}",
-        },
+        headers={"Content-Type": f"multipart/form-data; boundary={limite}"},
         method="POST",
     )
+    pedido.add_unredirected_header("X-API-Key", API_KEY)
     with urllib.request.urlopen(pedido, timeout=25) as resposta:
         return json.loads(resposta.read().decode("utf-8"))
 
@@ -637,7 +635,7 @@ def main(argv=None):
         parser.error("use uma pasta de saída fora de imagens/ (fixtures)")
     PASTA_FOTOS.mkdir(parents=True, exist_ok=True)
     API_URL = config.get("API_URL", "http://127.0.0.1:8000/upload")
-    API_KEY = config.get("API_KEY_ESP32") or config.get("API_KEY") or ""
+    API_KEY = config.get("API_KEY_VISUALIZADOR") or ""
     servidor = ThreadingHTTPServer(("127.0.0.1", PORTA_HTTP), Handler)
     try:
         leitor = LeitorSerial(PORTA_SERIAL)

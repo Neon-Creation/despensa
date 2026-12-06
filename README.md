@@ -1,6 +1,6 @@
 # Despensa
 
-A ESP32-CAM registra produtos por código de barras. A API FastAPI mantém o estoque e o histórico no SQLite, e o [dashboard](https://github.com/Neon-Creation/dashboard-despesa) acompanha as leituras em tempo real. Consulte o [guia de execução](GUIA_DE_EXECUCAO.md) para rodar a API, o painel e a câmera juntos.
+A ESP32-CAM registra produtos por código de barras. A [API pública](https://despensa-api-7nln.onrender.com/health) roda no Render com PostgreSQL no Neon; uma API local opcional usa SQLite. O [dashboard](https://github.com/Neon-Creation/dashboard-despesa) acompanha as leituras em tempo real. Consulte o [guia de execução](GUIA_DE_EXECUCAO.md) para instalar as dependências e rodar o painel e a câmera no Windows, Linux ou macOS.
 
 ## Fluxo de leitura
 
@@ -11,9 +11,13 @@ A ESP32-CAM registra produtos por código de barras. A API FastAPI mantém o est
 
 A [captura em rajada por USB](#captura-em-rajada-pelo-usb) é outro modo de usar o mesmo botão. Nos dois modos, a mesma API recebe a foto, identifica o GTIN e atualiza o painel.
 
-## API local
+## API pública e API local opcional
 
-Copie `.env.example` para `.env`. Gere dois valores diferentes com `openssl rand -hex 32` e use-os em `API_KEY_ESP32` e `API_KEY_DASHBOARD`. O modo legado aceita `API_KEY` somente quando as duas chaves específicas estão vazias. Configure pelo menos uma chave antes de usar as rotas autenticadas.
+O serviço atual usa `https://despensa-api-7nln.onrender.com` como URL base. No Render, `API_KEY_ESP32`, `API_KEY_DASHBOARD`, `API_KEY_VISUALIZADOR`, `ESP32_DEVICE_ID` e `DATABASE_URL` ficam em **Environment**. O dashboard usa a chave do seu papel no servidor; firmware e visualizador usam suas próprias chaves. A rota [`/health`](https://despensa-api-7nln.onrender.com/health) verifica também o banco. Veja o [passo a passo](GUIA_DE_EXECUCAO.md) para usar esse serviço sem iniciar uma API local.
+
+Para uma instância isolada no computador:
+
+Copie `.env.example` para `.env`. Gere uma chave diferente para cada cliente com `openssl rand -hex 32` e preencha `API_KEY_ESP32`, `API_KEY_DASHBOARD` e `API_KEY_VISUALIZADOR`. Deixe a chave legada `API_KEY` vazia. Para habilitar o PUT, configure `ESP32_DEVICE_ID` com o identificador da placa no [monitor serial](#firmware-esp32-s3-cam).
 
 ```bash
 cp .env.example .env
@@ -29,25 +33,25 @@ Você também pode iniciar o servidor diretamente após instalar as dependência
 DATABASE_PATH=./despensa-local.db python3 -m api.main
 ```
 
-Para testar o envio em uma API ativa, substitua `SUA_CHAVE_ESP32` pelo valor configurado. Use outra sessão para simular uma nova captura.
+Para testar um upload por software, use o valor configurado em `API_KEY_VISUALIZADOR`. Use outra sessão para simular uma nova captura.
 
 ```bash
 curl http://localhost:8000/upload \
-  -H "X-API-Key: SUA_CHAVE_ESP32" \
+  -H "X-API-Key: SUA_CHAVE_VISUALIZADOR" \
   -F "sessao=teste-miojo-01" \
   -F "file=@imagens/miojo.jpg"
 ```
 
-Se o código da foto continuar sem cadastro após a busca, cadastre-o pelo painel ou por `PUT` com o código devolvido no upload. A imagem acima corresponde a `7891079013373`.
+Se o código da foto continuar sem cadastro após a busca, cadastre-o pelo painel ou por `POST` com a chave do dashboard e o código devolvido no upload. A imagem acima corresponde a `7891079013373`.
 
 ```bash
-curl -X PUT http://localhost:8000/produto/7891079013373 \
+curl -X POST http://localhost:8000/produto/7891079013373 \
   -H "X-API-Key: SUA_CHAVE_DASHBOARD" \
   -H "Content-Type: application/json" \
   -d '{"nome":"Macarrão instantâneo","conteudo":"85 g","origem":"manual"}'
 ```
 
-O cadastro inicia com uma unidade por padrão. Para um produto existente, o `PUT` mantém a contagem atual se `quantidade` estiver ausente. Também aceita `marca`, `conteudo`, `foto_url` (HTTP ou HTTPS) e `origem`.
+O cadastro inicia com uma unidade por padrão. Para um produto existente, o cadastro preserva a contagem atual quando `quantidade` está ausente. Também aceita `marca`, `conteudo`, `foto_url` (HTTP ou HTTPS) e `origem`.
 
 ## Contrato HTTP
 
@@ -56,15 +60,18 @@ Envie a chave no cabeçalho `X-API-Key` nas rotas autenticadas.
 | Método | Rota | Chave | Função |
 |---|---|---|---|
 | `GET` | `/health` | Pública | Verifica a API e o acesso ao banco |
-| `POST` | `/upload` | ESP32 | Recebe uma imagem e registra a tentativa |
+| `POST` | `/upload` | ESP32 cadastrada ou visualizador | Recebe uma imagem e registra a tentativa |
 | `GET` | `/estoque` | ESP32 ou dashboard | Lista os produtos. `total` conta os códigos cadastrados |
 | `GET` | `/produto/{codigo}` | ESP32 ou dashboard | Consulta um produto, com foto e origem quando disponíveis |
-| `PUT` | `/produto/{codigo}` | ESP32 ou dashboard | Cadastra ou atualiza um produto |
+| `PUT` | `/produto/{codigo}` | ESP32 cadastrada | Cadastra ou atualiza um produto |
+| `POST` | `/produto/{codigo}` | Dashboard | Cadastra ou atualiza um produto |
 | `DELETE` | `/produto/{codigo}` | Dashboard | Exclui o cadastro e preserva as leituras anteriores |
 | `GET` | `/produto/{codigo}/sugestao` | Dashboard | Consulta os catálogos e retorna a sugestão e as fontes |
 | `GET` | `/produto/{codigo}/identificar-ia` | Dashboard | Consulta os catálogos e usa o Groq como alternativa, se habilitado |
 | `GET` | `/leituras?limit=25&offset=0` | Dashboard | Lista as tentativas, da mais recente para a mais antiga |
 | `GET` | `/events/estoque` | ESP32 ou dashboard | Acompanha os eventos de estoque e de leitura |
+
+O PUT exige a chave exclusiva `API_KEY_ESP32` e o cabeçalho `X-ESP32-ID` igual ao único `ESP32_DEVICE_ID` configurado no servidor. No Render, uploads por Wi-Fi também exigem esse par. A chave do visualizador tem acesso somente ao upload. O ID identifica o registro da placa e a chave autentica o cliente. Se a chave for copiada, o par pode ser reproduzido. Em caso de perda da placa ou vazamento, troque a chave no servidor e no firmware.
 
 `POST /upload` aceita imagens de até `MAX_UPLOAD_MB` (5 MB por padrão). Repetições com a mesma `sessao` retornam o resultado persistido. Clientes legados podem omitir `sessao`, e cada upload recebido é tratado como uma nova tentativa. Um produto contado retorna `acao: "contado"`, inclusive no cadastro automático. Um código conhecido pela leitura que ainda exige cadastro retorna `acao: "erro"` e `motivo: "nao_cadastrado"`. Falhas de leitura podem retornar `motivo: "sem_codigo"`, `"ambiguo"`, `"nao_suportado"`, `"imagem_invalida"` ou `"erro_leitura"`.
 
@@ -101,9 +108,11 @@ curl -N -H "X-API-Key: SUA_CHAVE_DASHBOARD" http://localhost:8000/events/estoque
 
 ### Firmware ESP32-S3-CAM
 
-Copie `firmware/secrets.h.example` para `firmware/secrets.h` e defina a URL completa de `/upload` e a chave `API_KEY_ESP32`. O endereço precisa ser acessível pela placa. Para a API no seu computador, use o IP dele na rede local, como `http://192.168.1.10:8000/upload`. Em HTTPS, configure o certificado raiz da cadeia usada pela API.
+Copie `firmware/secrets.h.example` para `firmware/secrets.h` e defina a URL completa de `/upload` e a chave `API_KEY_ESP32`. O exemplo aponta para a API pública. Para a API no seu computador, use o IP dele na rede local, como `http://192.168.1.10:8000/upload`. Em HTTPS, configure o certificado raiz da cadeia usada pela API.
 
 Compile `firmware/esp32_cam.ino` com ArduinoJson 7 e WiFiManager. Conecte o botão entre o GPIO 42 e GND e grave o firmware na placa. Quando a placa precisar configurar o Wi-Fi, conecte-se à rede `ESP32-CAM-Setup` e abra <http://192.168.4.1>. A saída serial usa 921600 baud. Feche o monitor serial antes de abrir outro programa que usa a porta.
+
+No monitor serial, envie `ID` seguido de uma quebra de linha e copie os 12 caracteres após `ESP32_ID|` para `ESP32_DEVICE_ID` no ambiente da API. Para substituir a placa, cadastre o novo ID e troque a chave dedicada.
 
 ### Prévia pelo USB
 
@@ -131,7 +140,7 @@ A prévia `FOTO` não ativa nem mantém o modo USB.
 python3 visualizador.py --porta /dev/ttyACM0
 ```
 
-Abra <http://127.0.0.1:8090>. O visualizador usa `API_KEY_ESP32` e a URL de
+Abra <http://127.0.0.1:8090>. O visualizador usa `API_KEY_VISUALIZADOR` e a URL de
 upload da variável `API_URL`, com padrão `http://127.0.0.1:8000/upload`.
 As imagens das rajadas ficam por padrão em `generated/fotos/`. Feche a
 prévia USB e o monitor serial antes de abrir o visualizador de rajada.
@@ -151,10 +160,10 @@ O simulador usa o mesmo formato multipart do firmware. Por padrão, inicia uma A
 
 ```bash
 python3 simular_esp32.py imagens/miojo.jpg \
-  --url http://localhost:8000/upload --chave SUA_CHAVE_ESP32
+  --url http://localhost:8000/upload
 ```
 
-Para um código que continuar sem cadastro, `--cadastrar --nome "Nome do produto"` faz `PUT` e simula uma nova captura com o mesmo JPEG e outra sessão. Em uma API existente, os uploads e o cadastro modificam o estoque dessa API.
+O simulador usa `API_KEY_VISUALIZADOR` para a API externa. Para um código que continuar sem cadastro, `--cadastrar --nome "Nome do produto"` usa `API_KEY_DASHBOARD` no `POST` do produto e simula uma nova captura. Em uma API existente, os uploads e o cadastro modificam o estoque dessa API.
 
 ### Scripts locais
 
@@ -179,7 +188,7 @@ Os leitores de estoque em terminal usam `despensa.db` na raiz. Para Gemini e bus
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements-dev.txt
-python3 -m pytest -q
+python3 -m pytest tests -q
 ```
 
-Os testes usam SQLite temporário e respostas simuladas dos provedores. A suíte SSE abre um servidor HTTP local. Mantenha `.env`, `firmware/secrets.h`, bancos de trabalho e seus arquivos auxiliares fora dos commits.
+Os testes usam SQLite temporário e respostas simuladas dos provedores. A suíte SSE abre um servidor HTTP local. A indicação de `tests` evita coletar os caches e ambientes em `generated/`. Mantenha `.env`, `firmware/secrets.h`, bancos de trabalho e seus arquivos auxiliares fora dos commits.

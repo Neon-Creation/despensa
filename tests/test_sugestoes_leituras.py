@@ -146,7 +146,7 @@ def test_sugestao_requer_dashboard_e_seleciona_gtin_exato(client, monkeypatch):
         campo: dados[campo]
         for campo in ("nome", "marca", "conteudo", "foto_url", "origem")
     }
-    salvo = client.put(
+    salvo = client.post(
         f"/produto/{CODIGO}", headers=DASHBOARD, json=dados_aplicados
     ).json()
     assert salvo["foto_url"] == dados["foto_url"]

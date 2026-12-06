@@ -115,12 +115,15 @@ def codigo_da_imagem(jpeg: bytes):
 
 
 @contextmanager
-def iniciar_api_local(porta: int, caminho_db: Path, chave: str):
+def iniciar_api_local(porta: int, caminho_db: Path, chave: str, chave_dashboard: str):
     """Sobe o app FastAPI em thread separada, apontando para um banco temporário."""
     from api.config import settings
 
     settings.DATABASE_PATH = str(caminho_db)
-    settings.API_KEY_ESP32 = chave
+    settings.DATABASE_URL = None
+    settings.API_KEY_ESP32 = None
+    settings.API_KEY_DASHBOARD = chave_dashboard
+    settings.API_KEY_VISUALIZADOR = chave
     from api.main import app
     from api.services.database import upsert_produto
 
@@ -160,6 +163,7 @@ def enviar_foto(url: str, chave: str, jpeg: bytes):
             "Content-Type": f"multipart/form-data; boundary={BOUNDARY}",
         },
         timeout=30,
+        allow_redirects=False,
     )
 
 
@@ -175,11 +179,11 @@ def main(argv=None) -> int:
     parser.add_argument("imagem", nargs="?", default="imagens/miojo.jpg")
     parser.add_argument("--url", help="URL de uma API já rodando (padrão: sobe uma local)")
     parser.add_argument("--porta", type=int, default=8000)
-    parser.add_argument("--chave", help="X-API-Key (padrão: API_KEY_ESP32 ou API_KEY legada do .env)")
+    parser.add_argument("--chave", help="Chave de upload (padrão: API_KEY_VISUALIZADOR)")
     parser.add_argument(
         "--cadastrar",
         action="store_true",
-        help="se o EAN não estiver cadastrado, chama PUT /produto/{codigo} e reenvia a foto",
+        help="se o EAN não estiver cadastrado, cadastra com a chave do dashboard e reenvia a foto",
     )
     parser.add_argument("--nome", default="Produto identificado via API")
     parser.add_argument("--marca", default="")
@@ -197,23 +201,26 @@ def main(argv=None) -> int:
 
     from api.config import settings
 
-    chave = args.chave or settings.API_KEY_ESP32
-    if not chave and not settings.API_KEY_DASHBOARD:
-        chave = settings.API_KEY
+    chave = args.chave or (settings.API_KEY_VISUALIZADOR if args.url else None)
     if args.url and not chave:
-        parser.error("configure API_KEY_ESP32 ou informe --chave para a API externa")
+        parser.error("configure API_KEY_VISUALIZADOR ou informe --chave para a API externa")
     chave = chave or secrets.token_urlsafe(24)
+    chave_dashboard = settings.API_KEY_DASHBOARD if args.url else secrets.token_urlsafe(24)
+    if args.cadastrar and not chave_dashboard:
+        parser.error("configure API_KEY_DASHBOARD para cadastrar na API externa")
     url = args.url or f"http://127.0.0.1:{args.porta}/upload"
     codigo = codigo_da_imagem(jpeg)
 
     with tempfile.TemporaryDirectory(prefix="despensa_esp32_") as temporario:
         caminho_db = Path(temporario) / "despensa.db"
-        api_local = nullcontext() if args.url else iniciar_api_local(args.porta, caminho_db, chave)
+        api_local = nullcontext() if args.url else iniciar_api_local(
+            args.porta, caminho_db, chave, chave_dashboard
+        )
         with api_local:
-            return simular_captura(args, url, chave, jpeg, codigo, caminho_db)
+            return simular_captura(args, url, chave, chave_dashboard, jpeg, codigo, caminho_db)
 
 
-def simular_captura(args, url, chave, jpeg, codigo, caminho_db):
+def simular_captura(args, url, chave, chave_dashboard, jpeg, codigo, caminho_db):
     mostrar_banco = codigo is not None and not args.url
     print(f"EAN na foto: {codigo}")
     if mostrar_banco:
@@ -235,15 +242,16 @@ def simular_captura(args, url, chave, jpeg, codigo, caminho_db):
         dados_primeira = json.loads(resposta.text)
         if args.cadastrar and dados_primeira.get("acao") == "erro" and dados_primeira.get("codigo"):
             ean = dados_primeira["codigo"]
-            url_put = url.rsplit("/upload", 1)[0] + "/produto/" + ean
-            print(f"\nProduto novo -> PUT {url_put}")
-            cadastro = requests.put(
-                url_put,
-                headers={"X-API-Key": chave, "Content-Type": "application/json"},
+            url_produto = url.rsplit("/upload", 1)[0] + "/produto/" + ean
+            print(f"\nProduto novo -> POST {url_produto}")
+            cadastro = requests.post(
+                url_produto,
+                headers={"X-API-Key": chave_dashboard},
                 json={"nome": args.nome, "marca": args.marca, "conteudo": args.conteudo},
                 timeout=30,
+                allow_redirects=False,
             )
-            print(f"HTTP PUT -> {cadastro.status_code} {cadastro.text}")
+            print(f"HTTP POST -> {cadastro.status_code} {cadastro.text}")
             if cadastro.status_code != 200:
                 return 1
             print("\nSimulando nova captura com a mesma foto após o cadastro...")

@@ -1,11 +1,13 @@
 #include "esp_camera.h"
 #include "esp_system.h"
 #include "esp_heap_caps.h"
+#include "esp_mac.h"
 #include <WiFi.h>
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
 #include <ArduinoJson.h>
 #include <WiFiManager.h>
+#include <time.h>
 #include "secrets.h"
 
 // --- PINOS INTERNOS DA CÂMERA (Freenove ESP32-S3-CAM) ---
@@ -49,6 +51,16 @@ unsigned long ultimoContatoUSB = 0;
 unsigned long ultimoClique = 0;
 bool houveClique = false;
 bool travaLeitura = false; // Variável global para travar a câmera
+
+String idDaPlaca() {
+  uint8_t mac[6];
+  if (esp_efuse_mac_get_default(mac) != ESP_OK) return "";
+  char id[13];
+  snprintf(id, sizeof(id), "%02X%02X%02X%02X%02X%02X",
+           mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  return String(id);
+}
+
 void configurarCamera() {
   camera_config_t config = {};
   config.ledc_channel = LEDC_CHANNEL_0;
@@ -108,6 +120,9 @@ void bipErroRede(){ bip(800); }
 void informarWiFiConectado() {
   // Reduz o pico de corrente do rádio; pode reduzir o alcance da conexão.
   WiFi.setTxPower(WIFI_POWER_11dBm);
+  if (strncmp(API_URL, "https://", 8) == 0) {
+    configTime(0, 0, "pool.ntp.org", "time.google.com");
+  }
   Serial.print("WiFi conectado: ");
   Serial.println(WiFi.localIP());
 }
@@ -164,6 +179,7 @@ bool enviarFotoHTTP(camera_fb_t* fb, const String& sessao, String& respostaJson,
   http.setConnectTimeout(5000);
   http.setTimeout(HTTP_TIMEOUT_MS);
   http.addHeader("X-API-Key", API_KEY);
+  http.addHeader("X-ESP32-ID", idDaPlaca());
   http.addHeader("Content-Type", String("multipart/form-data; boundary=") + boundary);
 
   String head = String("--") + boundary + "\r\n";
@@ -330,6 +346,7 @@ void setup() {
   pinMode(buzzerPin, OUTPUT);
   digitalWrite(buzzerPin, LOW); // Garante que o buzzer comece desligado
   Serial.begin(921600); // Mesma velocidade configurada no visualizador USB
+  Serial.println("ESP32_ID|" + idDaPlaca());
   pinMode(btnEntradaPin, INPUT_PULLUP);
   pinMode(ledPin, OUTPUT);
   digitalWrite(ledPin, LOW);
@@ -382,6 +399,9 @@ void loop() {
     }
     else if (comando == "FOTO") {
       tirarFoto(true);
+    }
+    else if (comando == "ID") {
+      Serial.println("ESP32_ID|" + idDaPlaca());
     }
     else if (comando == "LIDO") {
       travaLeitura = true;
