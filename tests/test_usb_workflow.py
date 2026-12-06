@@ -260,6 +260,7 @@ def test_multipart_sessao_sem_quebra_extra(monkeypatch):
     monkeypatch.setattr(viewer.urllib.request, "urlopen", abrir)
     viewer.enviar_para_api(JPEG, "sessao_teste-123")
     pedido = enviados[0]
+    assert pedido.unredirected_hdrs["X-api-key"] == "chave-de-teste"
     mensagem = BytesParser(policy=default).parsebytes(
         f'Content-Type: {pedido.get_header("Content-type")}\r\n\r\n'.encode() + pedido.data
     )

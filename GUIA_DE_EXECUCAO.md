@@ -13,7 +13,7 @@ Para obter um endereço HTTPS público, siga a seção [Publicar a API no Render
 
 ## 1. Inicie a API
 
-No diretório `despensa`, copie `.env.example` para `.env` e gere duas chaves distintas com `openssl rand -hex 32`. Configure `API_KEY_ESP32` e `API_KEY_DASHBOARD`. O campo legado `API_KEY` pode ficar vazio.
+No diretório `despensa`, copie `.env.example` para `.env` e gere chaves distintas com `openssl rand -hex 32`. Configure `API_KEY_ESP32`, `API_KEY_DASHBOARD` e `API_KEY_VISUALIZADOR`. Deixe `API_KEY` vazio e preencha `ESP32_DEVICE_ID` com o ID mostrado pela placa na serial.
 
 ```bash
 cp .env.example .env
@@ -37,12 +37,12 @@ Abra <http://127.0.0.1:8080>. A página Status mostra a conectividade. Estoque e
 
 ## 3. Envie uma captura
 
-**Com a placa.** Configure a URL de `/upload` e a chave ESP32 em `firmware/secrets.h`. Para testar uma API do computador na mesma rede, use o IP local do computador na URL. Grave o firmware, conecte a placa ao Wi-Fi pelo portal quando necessário e pressione o botão físico enquadrando um único código de barras. O visualizador USB é opcional. Veja os comandos na [configuração da câmera](README.md#câmera-e-ferramentas-locais).
+**Com a placa.** Configure a URL de `/upload` e a chave ESP32 em `firmware/secrets.h`. Para testar uma API do computador na mesma rede, use o IP local do computador na URL. Grave o firmware. Envie `ID` no monitor serial a 921600 baud e salve os caracteres após `ESP32_ID|` como `ESP32_DEVICE_ID` na API. Conecte a placa ao Wi-Fi pelo portal quando necessário e pressione o botão físico enquadrando um único código de barras. O visualizador USB é opcional. Veja os comandos na [configuração da câmera](README.md#câmera-e-ferramentas-locais).
 
 **Em rajada por USB.** Com a placa conectada e apenas um programa usando a
 porta serial, execute `python3 visualizador.py --porta /dev/ttyACM0` no
 diretório `despensa`. Abra <http://127.0.0.1:8090> e use o botão físico ou
-o botão da página. O computador envia a foto selecionada à API. Feche o
+o botão da página. O computador usa `API_KEY_VISUALIZADOR` para enviar a foto à URL de upload configurada em `API_URL`. Feche o
 visualizador de rajada para voltar ao botão por Wi-Fi. Veja a
 [configuração do modo USB](README.md#captura-em-rajada-pelo-usb).
 
@@ -50,7 +50,7 @@ visualizador de rajada para voltar ao botão por Wi-Fi. Veja a
 
 ```bash
 python3 simular_esp32.py imagens/miojo.jpg \
-  --url http://localhost:8000/upload --chave SUA_CHAVE_ESP32
+  --url http://localhost:8000/upload
 ```
 
 O histórico deve mostrar a leitura. Se o produto for identificado, ele aparece no estoque com a quantidade atualizada. Se for novo e as fontes não o identificarem, complete o cadastro no formulário do painel. Em caso de ambiguidade, reenquadre para deixar apenas um código na foto.
@@ -60,7 +60,7 @@ O histórico deve mostrar a leitura. Se o produto for identificado, ele aparece 
 | Sintoma | Verificação |
 |---|---|
 | Painel sem configuração | Confira `DESPENSA_API_URL` e `DESPENSA_API_KEY` no processo que serve o painel |
-| Upload rejeitado com 401 ou 403 | Confira a chave própria da ESP32 e a URL completa de `/upload` |
+| Upload rejeitado com 401 ou 403 | Confira o ID cadastrado e a chave da placa no modo Wi-Fi, ou a chave do visualizador no modo USB. Use a URL completa de `/upload` |
 | Placa sem acesso à API local | Teste o endereço de rede do computador na mesma rede Wi-Fi e confira a porta 8000 no seu firewall |
 | Porta USB ocupada | Feche o monitor serial e outros programas que usam a porta da ESP32 |
 | Prévia sem imagens por alguns segundos | Aguarde o upload da captura física terminar. A placa atende a serial após o envio |
@@ -72,10 +72,10 @@ Para a lista de rotas, formatos dos eventos e testes, consulte o [README](README
 O plano gratuito do Render fornece a URL HTTPS da API. O PostgreSQL do Neon guarda o estoque e as leituras entre reinícios. Para uso leve, os dois planos custam US$ 0 dentro das cotas. O Render suspende a API após 15 minutos sem tráfego e pode levar cerca de um minuto para reativá-la. [Limites do Render](https://render.com/docs/free) · [Plano gratuito do Neon](https://neon.com/pricing)
 
 1. No Neon, crie um projeto **Free** na região **AWS US East (N. Virginia)**. Em **Connect**, copie a URL PostgreSQL com as opções TLS fornecidas pelo Neon. [Console do Neon](https://console.neon.tech/)
-2. Envie a versão com o `render.yaml` ao repositório `Neon-Creation/despensa`. No Render, escolha **New → Blueprint**, vincule o repositório, selecione o branch com o arquivo e cole a URL do Neon em `DATABASE_URL`. O Blueprint seleciona o plano **Free** e gera as duas chaves de API. Se já usa o Groq, cadastre `GROQ_API_KEY` no ambiente do serviço. [Dashboard do Render](https://dashboard.render.com/)
+2. Envie a versão com o `render.yaml` ao repositório `Neon-Creation/despensa`. No Render, escolha **New → Blueprint**, vincule o repositório, selecione o branch com o arquivo e informe a URL do Neon em `DATABASE_URL` e o ID da placa em `ESP32_DEVICE_ID`. O Blueprint seleciona o plano **Free** e gera chaves distintas para a placa, o dashboard e o visualizador. Em um serviço existente, confira o ID em **Environment** antes do deploy. Se já usa o Groq, cadastre `GROQ_API_KEY` no ambiente do serviço. [Dashboard do Render](https://dashboard.render.com/)
 3. Abra `/health` na URL pública atribuída pelo Render. Aguarde o JSON com `"status":"ok"` e `"database":"connected"` antes de configurar os clientes.
 4. Se já tem estoque e leituras no SQLite, importe o banco conforme a seção abaixo antes de voltar a cadastrar produtos ou enviar fotos.
-5. No servidor do dashboard, defina `DESPENSA_API_URL` como a URL base e `DESPENSA_API_KEY` como o valor de `API_KEY_DASHBOARD` no Render. Para o firmware, use a URL HTTPS com `/upload`, o valor de `API_KEY_ESP32` e a CA raiz que valida o certificado do host em `firmware/secrets.h`. Se a API estiver suspensa, abra `/health` e aguarde a resposta antes da primeira foto. A placa tem timeout de 15 segundos por tentativa.
+5. No servidor do dashboard, defina `DESPENSA_API_URL` como a URL base e `DESPENSA_API_KEY` como o valor de `API_KEY_DASHBOARD` no Render. Para o firmware, use a URL HTTPS com `/upload`, o valor de `API_KEY_ESP32` e a CA raiz que valida o certificado do host em `firmware/secrets.h`. Para o visualizador, use a mesma URL de upload e a chave `API_KEY_VISUALIZADOR` no ambiente local. Se a API estiver suspensa, abra `/health` e aguarde a resposta antes da primeira foto. A placa tem timeout de 15 segundos por tentativa.
 
 ### Importar o estoque local
 

@@ -15,14 +15,14 @@ class Settings(BaseSettings):
 
     Chaves de API por cliente
     -------------------------
-    Prefira usar ``API_KEY_ESP32`` e ``API_KEY_DASHBOARD`` em implantações novas.
+    Use chaves distintas para ESP32, dashboard e visualizador.
     Cada chave identifica o tipo de cliente nas respostas de autenticação e nos
     logs, e separa os contadores de rate limit por tipo.
 
     ``API_KEY`` permanece como fallback de compatibilidade: se as chaves
     específicas não estiverem definidas, qualquer requisição que a apresente é
-    autenticada como ``esp32``. Isso mantém implantações existentes funcionando
-    sem alteração de configuração.
+    autenticada como ``esp32`` nas rotas legadas. O PUT exige a chave dedicada
+    e o identificador da placa cadastrada.
 
     Gere chaves específicas distintas com ``openssl rand -hex 32`` e
     configure-as no ``.env`` ou no ambiente do container.
@@ -34,6 +34,8 @@ class Settings(BaseSettings):
     # Chaves específicas por cliente (None = não configurada).
     API_KEY_ESP32: Optional[str] = None
     API_KEY_DASHBOARD: Optional[str] = None
+    API_KEY_VISUALIZADOR: Optional[str] = None
+    ESP32_DEVICE_ID: str = Field(default="", pattern=r"^(?:[0-9A-F]{12})?$")
 
     DATABASE_PATH: str = "/data/despensa.db"
     DATABASE_URL: Optional[SecretStr] = None

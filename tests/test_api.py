@@ -229,10 +229,10 @@ def test_obter_produto_com_ean_invalido_retorna_400(client, api_key, codigo):
 
 
 @pytest.mark.parametrize("codigo", EANS_INVALIDOS)
-def test_cadastrar_produto_com_ean_invalido_retorna_400(client, api_key, codigo):
-    resposta = client.put(
+def test_cadastrar_produto_com_ean_invalido_retorna_400(client, codigo):
+    resposta = client.post(
         f"/produto/{codigo}",
-        headers={"X-API-Key": api_key},
+        headers={"X-API-Key": "chave-dashboard-teste"},
         json={"nome": "Produto teste"},
     )
     assert resposta.status_code == 400

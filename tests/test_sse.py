@@ -118,7 +118,7 @@ def test_sse_recebe_evento_apos_upload(base_url):
     assert _esperar(lambda: events.eventos.quantidade_inscritos == 0)
 
 
-def test_sse_recebe_evento_apos_put(base_url):
+def test_sse_recebe_evento_apos_post_do_dashboard(base_url):
     with requests.get(
         f"{base_url}/events/estoque",
         headers={"X-API-Key": CHAVE},
@@ -128,9 +128,9 @@ def test_sse_recebe_evento_apos_put(base_url):
         assert resposta.status_code == 200
         assert _esperar(lambda: events.eventos.quantidade_inscritos == 1)
 
-        cadastro = requests.put(
+        cadastro = requests.post(
             f"{base_url}/produto/7899999999999",
-            headers={"X-API-Key": CHAVE},
+            headers={"X-API-Key": CHAVE_DASHBOARD},
             json={"nome": "Produto via SSE"},
             timeout=10,
         )

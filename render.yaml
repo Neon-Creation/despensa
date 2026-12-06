@@ -14,3 +14,7 @@ services:
         generateValue: true
       - key: API_KEY_DASHBOARD
         generateValue: true
+      - key: API_KEY_VISUALIZADOR
+        generateValue: true
+      - key: ESP32_DEVICE_ID
+        sync: false
