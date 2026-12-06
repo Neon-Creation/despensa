@@ -1,6 +1,8 @@
 """Aplicação FastAPI: upload de fotos da ESP32 e healthcheck."""
 
 import logging
+import os
+from contextlib import asynccontextmanager
 from typing import Optional
 
 from fastapi import (
@@ -34,7 +36,7 @@ from api.schemas import (
     ProdutoUpsert,
     UploadResponse,
 )
-from api.services.database import health_check_db, listar_leituras
+from api.services.database import health_check_db, inicializar_banco, listar_leituras
 from api.services.estoque import (
     get_estoque,
     get_produto,
@@ -62,7 +64,15 @@ def _rate_limit_key(request: Request) -> str:
     return ip
 
 
-app = FastAPI(title="Despensa API", version="1.0.0")
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    if os.getenv("RENDER") == "true" and not settings.DATABASE_URL:
+        raise RuntimeError("Configure DATABASE_URL para usar armazenamento persistente no Render.")
+    await run_in_threadpool(inicializar_banco)
+    yield
+
+
+app = FastAPI(title="Despensa API", version="1.0.0", lifespan=lifespan)
 
 # CORS aberto para depuração local (restringir em produção).
 app.add_middleware(
@@ -127,10 +137,15 @@ async def upload_foto(
     return await processar_upload(conteudo, sessao)
 
 
+@app.get("/live", include_in_schema=False)
+async def live():
+    return {"status": "ok"}
+
+
 @app.get("/health")
 async def health():
     """Reporta disponibilidade da API e do banco de dados."""
-    db_ok = health_check_db()
+    db_ok = await run_in_threadpool(health_check_db)
     return {
         "status": "ok" if db_ok else "degraded",
         "database": "connected" if db_ok else "disconnected",
@@ -146,7 +161,7 @@ async def listar_estoque(
     """Lista todos os produtos do estoque ordenados por nome."""
     request.state.client_info = client
     logger.info("estoque client_type=%s", client.client_type)
-    return get_estoque()
+    return await run_in_threadpool(get_estoque)
 
 
 @app.get("/produto/{codigo}", response_model=ProdutoResponse)
@@ -159,7 +174,7 @@ async def obter_produto(
     """Retorna detalhes de um produto específico pelo código EAN."""
     request.state.client_info = client
     logger.info("get_produto codigo=%s client_type=%s", codigo, client.client_type)
-    produto = get_produto(codigo)
+    produto = await run_in_threadpool(get_produto, codigo)
     if not produto:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Produto não encontrado")
     return produto
@@ -211,7 +226,7 @@ async def cadastrar_produto(
     """
     request.state.client_info = client
     logger.info("put_produto codigo=%s client_type=%s", codigo, client.client_type)
-    return salvar_produto(codigo, dados)
+    return await run_in_threadpool(salvar_produto, codigo, dados)
 
 
 @app.delete("/produto/{codigo}", response_model=ExclusaoResponse)

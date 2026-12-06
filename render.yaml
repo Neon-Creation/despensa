@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: despensa-api
+    runtime: docker
+    plan: free
+    region: virginia
+    dockerfilePath: ./api/Dockerfile
+    dockerContext: .
+    healthCheckPath: /live
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: API_KEY_ESP32
+        generateValue: true
+      - key: API_KEY_DASHBOARD
+        generateValue: true

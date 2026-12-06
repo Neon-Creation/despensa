@@ -1,6 +1,6 @@
 # Despensa
 
-A ESP32-CAM registra produtos por código de barras. A API FastAPI mantém o estoque e o histórico no SQLite, e o [dashboard](https://github.com/Neon-Creation/dashboard-despesa) acompanha as leituras em tempo real. Consulte o [guia de execução](GUIA_DE_EXECUCAO.md) para rodar a API, o painel e a câmera juntos.
+A ESP32-CAM registra produtos por código de barras. A API FastAPI mantém o estoque e o histórico em SQLite no ambiente local ou PostgreSQL na nuvem. O [dashboard](https://github.com/Neon-Creation/dashboard-despesa) acompanha as leituras em tempo real. Consulte o [guia de execução](GUIA_DE_EXECUCAO.md) para rodar a API, o painel e a câmera juntos ou [publicar a API gratuitamente](GUIA_DE_EXECUCAO.md#publicar-a-api-no-render-com-neon).
 
 ## Fluxo de leitura
 

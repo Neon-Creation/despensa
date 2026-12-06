@@ -1,0 +1,9 @@
+**
+!api/
+!api/**
+!comum.py
+!config.py
+!leitor_groq.py
+!zbar_compat.py
+**/__pycache__
+**/*.pyc

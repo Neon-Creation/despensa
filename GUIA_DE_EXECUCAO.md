@@ -9,6 +9,8 @@
 
 Use versões dos dois repositórios que implementem `/leituras` e o fluxo de cadastro automático. Para o passo a passo sem hardware, rode apenas a API e o painel, e envie uma foto pelo simulador.
 
+Para obter um endereço HTTPS público, siga a seção [Publicar a API no Render com Neon](#publicar-a-api-no-render-com-neon).
+
 ## 1. Inicie a API
 
 No diretório `despensa`, copie `.env.example` para `.env` e gere duas chaves distintas com `openssl rand -hex 32`. Configure `API_KEY_ESP32` e `API_KEY_DASHBOARD`. O campo legado `API_KEY` pode ficar vazio.
@@ -64,3 +66,24 @@ O histórico deve mostrar a leitura. Se o produto for identificado, ele aparece 
 | Prévia sem imagens por alguns segundos | Aguarde o upload da captura física terminar. A placa atende a serial após o envio |
 
 Para a lista de rotas, formatos dos eventos e testes, consulte o [README](README.md).
+
+## Publicar a API no Render com Neon
+
+O plano gratuito do Render fornece a URL HTTPS da API. O PostgreSQL do Neon guarda o estoque e as leituras entre reinícios. Para uso leve, os dois planos custam US$ 0 dentro das cotas. O Render suspende a API após 15 minutos sem tráfego e pode levar cerca de um minuto para reativá-la. [Limites do Render](https://render.com/docs/free) · [Plano gratuito do Neon](https://neon.com/pricing)
+
+1. No Neon, crie um projeto **Free** na região **AWS US East (N. Virginia)**. Em **Connect**, copie a URL PostgreSQL com as opções TLS fornecidas pelo Neon. [Console do Neon](https://console.neon.tech/)
+2. Envie a versão com o `render.yaml` ao repositório `Neon-Creation/despensa`. No Render, escolha **New → Blueprint**, vincule o repositório, selecione o branch com o arquivo e cole a URL do Neon em `DATABASE_URL`. O Blueprint seleciona o plano **Free** e gera as duas chaves de API. Se já usa o Groq, cadastre `GROQ_API_KEY` no ambiente do serviço. [Dashboard do Render](https://dashboard.render.com/)
+3. Abra `/health` na URL pública atribuída pelo Render. Aguarde o JSON com `"status":"ok"` e `"database":"connected"` antes de configurar os clientes.
+4. Se já tem estoque e leituras no SQLite, importe o banco conforme a seção abaixo antes de voltar a cadastrar produtos ou enviar fotos.
+5. No servidor do dashboard, defina `DESPENSA_API_URL` como a URL base e `DESPENSA_API_KEY` como o valor de `API_KEY_DASHBOARD` no Render. Para o firmware, use a URL HTTPS com `/upload`, o valor de `API_KEY_ESP32` e a CA raiz que valida o certificado do host em `firmware/secrets.h`. Se a API estiver suspensa, abra `/health` e aguarde a resposta antes da primeira foto. A placa tem timeout de 15 segundos por tentativa.
+
+### Importar o estoque local
+
+Faça uma cópia do SQLite que contém seu estoque. Se a API local estiver no Docker Compose, rode estes comandos dentro de `despensa` para obter um snapshot consistente do volume.
+
+```sh
+docker compose exec api python -c "import os, sqlite3; sqlite3.connect(os.environ['DATABASE_PATH']).backup(sqlite3.connect('/tmp/estoque-local.db'))"
+docker compose cp api:/tmp/estoque-local.db ./estoque-local.db
+```
+
+Com o ambiente virtual local ativo, instale as dependências da API com `python -m pip install -r api/requirements.txt`. Defina `DATABASE_URL` no ambiente do terminal com a URL do Neon e rode `python -m api.migrar_sqlite estoque-local.db`. Use o caminho real do seu snapshot. O importador copia produtos, quantidades e histórico em uma transação e exige um destino vazio. Mantenha a URL e as chaves fora do Git.

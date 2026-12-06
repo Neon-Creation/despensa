@@ -36,6 +36,7 @@ class Settings(BaseSettings):
     API_KEY_DASHBOARD: Optional[str] = None
 
     DATABASE_PATH: str = "/data/despensa.db"
+    DATABASE_URL: Optional[SecretStr] = None
     HOST: str = "0.0.0.0"
     PORT: int = 8000
     LOG_LEVEL: str = "INFO"
