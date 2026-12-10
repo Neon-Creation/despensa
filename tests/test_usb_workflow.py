@@ -180,6 +180,7 @@ def test_estado_firmware_wifi_usb_expiracao_sem_placa(tmp_path):
     funcoes = firmware[firmware.index("void selecionarModoUSB"):]
     stubs = r'''
 #include <cassert>
+#include <cstdint>
 #include <deque>
 #include <string>
 #include <vector>
@@ -187,8 +188,14 @@ def test_estado_firmware_wifi_usb_expiracao_sem_placa(tmp_path):
 using std::string;
 struct String : string {
   String(const string& s): string(s) {}
+  String(const char* s): string(s) {}
   void trim() {}
 };
+const int ESP_OK = 0;
+int esp_efuse_mac_get_default(uint8_t* mac) {
+  for (int i=0; i<6; ++i) mac[i]=i;
+  return ESP_OK;
+}
 unsigned long agora = 0;
 int botao = 1, uploads = 0, previas = 0, bipes = 0;
 unsigned long millis() { return agora; }
@@ -206,7 +213,7 @@ struct SerialMock {
   String readStringUntil(char) {
     auto c=comandos.front(); comandos.pop_front(); return String(c);
   }
-  void println(const char* s) { linhas.push_back(s); }
+  void println(const string& s) { linhas.push_back(s); }
 } Serial;
 struct WiFiMock { int status() { return WL_CONNECTED; } } WiFi;
 struct PortalMock { bool process() { return false; } } portalWiFi;

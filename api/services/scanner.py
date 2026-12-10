@@ -12,6 +12,7 @@ from starlette.concurrency import run_in_threadpool
 
 from api.config import settings
 from api.services.database import (
+    ConflitoOperacaoSessao,
     obter_leitura_sessao,
     registrar_leitura,
     tem_cadastro_para_leitura,
@@ -95,59 +96,71 @@ async def _identificar_automaticamente(codigo: str):
 
 def _resposta(leitura: dict, sessao: str | None) -> dict:
     motivo = leitura["acao"]
+    acao = None
+    if motivo in RESULTADOS_COM_ESTOQUE:
+        acao = "contado"
+    elif motivo == "retirado":
+        acao = "retirado"
+    elif motivo in ("nao_cadastrado", "retirada_nao_cadastrado", "estoque_zerado"):
+        acao = "erro"
     resposta = {
         "lido": bool(leitura["lido"]),
         "codigo": leitura["codigo"],
         "produto": leitura["produto_nome"],
-        "acao": "erro"
-        if motivo == "nao_cadastrado"
-        else "contado"
-        if motivo in RESULTADOS_COM_ESTOQUE
-        else None,
-        "quantidade": 0 if motivo == "nao_cadastrado" else leitura["quantidade_apos"],
+        "acao": acao,
+        "quantidade": 0 if motivo in ("nao_cadastrado", "retirada_nao_cadastrado") else leitura["quantidade_apos"],
         "mensagem": leitura["mensagem"],
     }
     if leitura["origem"] is not None:
         resposta["origem"] = leitura["origem"]
-    if motivo not in RESULTADOS_COM_ESTOQUE and (
+    if motivo not in (*RESULTADOS_COM_ESTOQUE, "retirado") and (
         sessao or motivo not in ("sem_codigo", "imagem_invalida")
     ):
         resposta["motivo"] = motivo
     return resposta
 
 
-async def processar_upload(conteudo_bytes: bytes, sessao: str | None = None) -> dict:
+async def processar_upload(conteudo_bytes: bytes, sessao: str | None = None, operacao: str = "entrada") -> dict:
     """Identifica produtos novos antes de pedir cadastro manual."""
     if sessao:
         anterior = await run_in_threadpool(obter_leitura_sessao, sessao)
         if anterior:
+            if anterior["operacao"] != operacao:
+                raise ConflitoOperacaoSessao("Sessão já usada para outra operação")
             return _resposta(anterior, sessao)
 
     codigo, motivo, mensagem = await run_in_threadpool(_ler_codigo, conteudo_bytes)
     sugestao = None
     codigo_em_busca = None
-    if codigo and settings.PRODUTO_LOOKUP_ATIVO and not await run_in_threadpool(tem_cadastro_para_leitura, codigo):
+    if (
+        operacao == "entrada" and codigo and settings.PRODUTO_LOOKUP_ATIVO
+        and not await run_in_threadpool(tem_cadastro_para_leitura, codigo)
+    ):
         codigo_em_busca = codigo
         eventos.notificar_produto_identificando(codigo)
         sugestao, mensagem = await _identificar_automaticamente(codigo)
     leitura, nova = await run_in_threadpool(
         registrar_leitura, sessao=sessao, codigo=codigo, motivo=motivo,
-        mensagem=mensagem, sugestao=sugestao,
+        mensagem=mensagem, sugestao=sugestao, operacao=operacao,
     )
     if nova:
         codigo = leitura["codigo"]
         motivo = leitura["acao"]
-        if motivo in RESULTADOS_COM_ESTOQUE:
+        if motivo in RESULTADOS_COM_ESTOQUE or motivo == "retirado":
+            acao_estoque = (
+                "cadastrado" if motivo == "cadastrado_automaticamente"
+                else "decrementado" if motivo == "retirado" else "incrementado"
+            )
             eventos.notificar(
                 codigo=codigo,
                 quantidade=leitura["quantidade_apos"],
-                acao="cadastrado" if motivo == "cadastrado_automaticamente" else "incrementado",
+                acao=acao_estoque,
             )
             if codigo_em_busca:
                 eventos.notificar_produto_identificado(
                     codigo_em_busca, {"nome": leitura["produto_nome"], "origem": leitura["origem"]}
                 )
-        elif motivo == "nao_cadastrado":
+        elif motivo == "nao_cadastrado" and operacao == "entrada":
             eventos.notificar_produto_nao_cadastrado(codigo)
             eventos.notificar_produto_nao_identificado(codigo)
         eventos.notificar_leitura(leitura)

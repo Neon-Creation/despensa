@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field, field_validator
 EAN_PATTERN = r"^[0-9]{8,14}$"
 EanCodigo = Annotated[str, Field(pattern=EAN_PATTERN)]
 OrigemProduto = Literal["Open Food Facts", "UPCitemdb", "Cosmos", "Groq", "manual"]
-MotivoLeitura = Literal["nao_cadastrado", "sem_codigo", "ambiguo", "nao_suportado", "imagem_invalida", "erro_leitura"]
+MotivoLeitura = Literal["nao_cadastrado", "retirada_nao_cadastrado", "estoque_zerado", "sem_codigo", "ambiguo", "nao_suportado", "imagem_invalida", "erro_leitura"]
 StatusSugestao = Literal["encontrado", "nao_encontrado", "erro", "invalido", "indisponivel"]
 
 
@@ -33,7 +33,7 @@ class UploadResponse(BaseModel):
     lido: bool
     codigo: Optional[str] = None
     produto: Optional[str] = None
-    acao: Optional[str] = None  # "contado" | "erro"
+    acao: Optional[str] = None  # "contado" | "retirado" | "erro"
     quantidade: Optional[int] = None
     mensagem: Optional[str] = None
     motivo: Optional[MotivoLeitura] = None
@@ -106,7 +106,7 @@ class LeituraResponse(BaseModel):
     timestamp: datetime
     codigo: Optional[EanCodigo] = None
     produto_nome: Optional[str] = None
-    acao: Literal["contado", "cadastrado_automaticamente", MotivoLeitura]
+    acao: Literal["contado", "retirado", "cadastrado_automaticamente", MotivoLeitura]
     quantidade_apos: Optional[int] = None
     lido: bool
     origem: Optional[str] = None

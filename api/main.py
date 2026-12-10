@@ -42,7 +42,7 @@ from api.schemas import (
     ProdutoUpsert,
     UploadResponse,
 )
-from api.services.database import health_check_db, inicializar_banco, listar_leituras
+from api.services.database import ConflitoOperacaoSessao, health_check_db, inicializar_banco, listar_leituras
 from api.services.estoque import (
     get_estoque,
     get_produto,
@@ -111,13 +111,16 @@ async def upload_foto(
     request: Request,
     file: UploadFile = File(...),
     sessao: Optional[str] = Form(default=None, min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$"),
+    operacao: str = Form(default="entrada", pattern=r"^(entrada|retirada)$"),
     client: ClientInfo = Depends(verify_upload),
 ):
     """Recebe uma imagem JPEG, lê o EAN e atualiza a quantidade no banco.
 
     Aceita a ESP32 via Wi-Fi e o visualizador USB com credenciais distintas.
     """
-    logger.info("upload client_type=%s", client.client_type)
+    if operacao == "retirada" and not sessao:
+        raise HTTPException(422, "Retirada exige sessao")
+    logger.info("upload client_type=%s operacao=%s", client.client_type, operacao)
 
     if not file.content_type or not file.content_type.startswith("image/"):
         raise HTTPException(
@@ -133,7 +136,10 @@ async def upload_foto(
             detail=f"Arquivo excede {settings.MAX_UPLOAD_MB}MB",
         )
 
-    return await processar_upload(conteudo, sessao)
+    try:
+        return await processar_upload(conteudo, sessao, operacao)
+    except ConflitoOperacaoSessao as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
 
 
 @app.get("/live", include_in_schema=False)
